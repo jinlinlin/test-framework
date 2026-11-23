@@ -26,13 +26,17 @@ environments:
     description: "测试环境（联调测试机）"
 
   # 预发布环境
+  # 2026-11-23 实测：本 host 的 /restapi/** 整体返回 Express 风格 404，根路径 302
+  # 跳 /welcome/ 且页面是 OnlyOffice 社区版——预发前端已不在此地址，需用时重新确认
   pre:
     base_url: "https://pre-uniresearch.uniplore.com/restapi"
     description: "预发布环境（上线前验证）"
 
-  # 生产环境
+  # 生产环境（前端入口 https://app.uniresearch.cn/#/home，API 挂同域 /restapi 下）
+  # 2026-11-23 实测：业务端点返 HTTP 401 + {"code":401}、auth/oauth2/token 返 401
+  # 而非 404，证实 SPA 与 /restapi 路由均在此 host（旧值 uniresearch.uniplore.com 已不可达）
   prod:
-    base_url: "https://uniresearch.uniplore.com/restapi"
+    base_url: "https://app.uniresearch.cn/restapi"
     description: "生产环境（线上）"
 
 # =============================================================================
