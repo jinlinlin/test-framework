@@ -1,11 +1,12 @@
 """pytest 全局夹具（移植自 agent-test/conftest.py，A′-3 最小子集 + 真实环境回补）。
 
-与源仓的差异只有一处刻意不回补：方案 2 浏览器滑块登录（core/utils/
-browser_login.py）未随迁——真实环境验证按 TOKEN 复用 → REFRESH_TOKEN 续期
-两级回退已够（lazy import 分支报错后自然走 pytest.skip，不崩溃）；
-连带 peer_token 跨账号用例（依赖 auto_login）在当前环境恒为 skip。
-Langfuse Trace 钩子已回补：LANGFUSE_* 未配置时 reporter.enabled=False 静默跳过，
-offline 用例不建 Trace（源仓 2026-10-28 实测防污染约定，随迁保留）。
+与源仓的差异：方案 2 浏览器滑块登录（源仓 core/utils/browser_login.py）不在
+用例栈内重建，改用框架通用认证层 test_framework.core.auth（登录态缓存 →
+静默续期 → API 密码 → 浏览器滑块四级解析链，供后续 UI 自动化栈同源复用）；
+经 pytest.ini 的 pythonpath 引入仓库根，框架包不可用时 lazy import 失败仍落入
+原有 skip 分支（不崩收集）。Langfuse Trace 钩子已回补：LANGFUSE_* 未配置时
+ reporter.enabled=False 静默跳过，offline 用例不建 Trace（源仓 2026-10-28
+ 实测防污染约定，随迁保留）。
 
 本文件另提供 score_sink 夹具：评分收口层（源仓无对应机制，为框架侧新契约）——
 把 Judge 结果写入 junit <properties> 的 score/threshold/dimensions，供
@@ -119,10 +120,14 @@ def _verify_token(token_value: str) -> bool:
 
 
 def _do_login() -> str:
-    """获取有效 token：先复用已有 → 再 refresh_token 续期 → 最后重新登录。
+    """获取有效 token：先复用已有 → 再 refresh_token 续期 → 最后框架认证层登录。
 
-    方案 2（浏览器滑块登录）实现未随迁：lazy import 失败后落入全部失败
-    分支 pytest.skip，行为友好且可观测（见文件头差异声明）。
+    方案 2 走 test_framework.core.auth.login()：内部按登录态缓存 → 静默续期
+    → API 密码 → 浏览器滑块四级降级（框架已自管过期推算），本函数把 .env
+    的 REFRESH_TOKEN 作为续期令牌供给它。框架包 import 失败时落入全部失败分支
+    pytest.skip，行为友好且可观测（见文件头差异声明）。本函数自带的方案 0/1
+    不做去除：它们面向“连缓存快照都没有但 .env 里有老 token”的形态，并把新
+    token 回写 .env——写文件属副作用，按约定不归框架包。
 
     Returns:
         str: 有效的 access_token
@@ -158,21 +163,27 @@ def _do_login() -> str:
         except TokenRefreshError as exc:
             print(f"\n[Token 续期] 自动刷新失败：{exc}")
 
-    # ── 方案 2：自动登录（API 密码 → 浏览器滑块）；browser_login 未随迁 ──
+    # ── 方案 2：框架通用认证层登录（缓存 → 静默续期 → API 密码 → 浏览器滑块）──
     login_user = config.get("LOGIN_USERNAME")
     login_pass = config.get("LOGIN_PASSWORD")
     if login_user and login_pass:
         try:
-            from core.utils.browser_login import BrowserLoginError, auto_login
-            result = auto_login()
-            new_token = result["access_token"]
-            new_refresh = result.get("refresh_token")
+            from test_framework.core.auth import AccountCredential, login
+            bundle = login(
+                AccountCredential(login_user, login_pass),
+                base_url=config.base_url,
+                # 框架第 2 级（静默续期）的令牌供给：不传则它只能从框架自己
+                # 的缓存快照里找，而“.env 里那个 REFRESH_TOKEN”属于调用方自持
+                # ——读哪个文件是副作用（不归框架），能不能续上才是能力（归框架）
+                refresh_token=config.get("REFRESH_TOKEN"),
+            )
+            new_token = bundle.access_token
             config.set_runtime_token(new_token)
-            update_env_token(new_token, new_refresh or None)
-            print(f"\n[Token 获取] 自动登录成功：{login_user}")
+            update_env_token(new_token, bundle.refresh_token or None)
+            print(f"\n[Token 获取] 框架认证层登录成功：{login_user}（source={bundle.source}）")
             return new_token
         except Exception as exc:
-            print(f"\n[Token 获取] 自动登录失败：{exc}")
+            print(f"\n[Token 获取] 框架认证层登录失败：{exc}")
 
     # ── 全部失败 ──
     pytest.skip(
@@ -206,9 +217,10 @@ def token() -> str:
 def peer_token() -> str:
     """第二个账号（对端账号）的登录态 token：跨账号越权用例需要两个独立账号。
 
-    未配置 LOGIN_USERNAME_B/LOGIN_PASSWORD_B 或登录失败时跳过用例（而非默认通过）；
-    不写入 .env（与主账号登录态隔离，会话属主为对端账号）。
-    当前 browser_login 未随迁，本夹具恒走 skip 分支。
+    经框架通用认证层 test_framework.core.auth 现场登录对端账号（不读现成
+    token，B 的登录态不能与 A 混用；label="B" 使登录态缓存与主账号物理隔离）。
+    未配置 LOGIN_USERNAME_B/LOGIN_PASSWORD_B 或登录失败时跳过用例（而非默认
+    通过）；不写入 .env（会话属主为对端账号，避免污染主账号登录态）。
     """
     peer_user = config.get("LOGIN_USERNAME_B")
     peer_pass = config.get("LOGIN_PASSWORD_B")
@@ -222,12 +234,18 @@ def peer_token() -> str:
     except ConfigError as exc:
         pytest.skip(str(exc))
     try:
-        from core.utils.browser_login import auto_login
-        result = auto_login(peer_user, peer_pass)
+        from test_framework.core.auth import AccountCredential, login
+        bundle = login(
+            AccountCredential(peer_user, peer_pass, label="B"),
+            base_url=config.base_url,
+        )
     except Exception as exc:
         pytest.skip(f"对端账号 {peer_user} 登录失败，无法验证跨账号越权：{exc}")
-    print(f"\n[对端账号] 登录成功：{peer_user}（token 长度={len(result['access_token'])}）")
-    return result["access_token"]
+    print(
+        f"\n[对端账号] 登录成功：{peer_user}"
+        f"（token 长度={len(bundle.access_token)}，source={bundle.source}）"
+    )
+    return bundle.access_token
 
 
 @pytest.fixture(scope="session")

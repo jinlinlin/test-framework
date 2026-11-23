@@ -77,6 +77,9 @@ PROBE_PATTERN = re.compile(rf"monkeypatch\.(?:setenv|delenv)\(\s*[\"']({KEY_NAME
 # 由多模型对比脚本运行时注入，故走白名单而非模板
 READ_ALLOWLIST = {
     "TEST_MODEL_OUTPUT_DIR": "多模型对比时由调用方运行时注入（conftest.py 覆盖产物目录），非用户配置项",
+    # 框架认证层（test_framework/core/auth）读的两个运行时键说明：
+    # PYTEST_XDIST_WORKER 由 pytest-xdist 注入，非用户配置；不进模板
+    "PYTEST_XDIST_WORKER": "pytest-xdist 并行时由运行器注入（state_store worker 缓存分文件），非用户配置项",
 }
 
 # A4 白名单：pytest 内建选项（无需插件）
@@ -106,10 +109,17 @@ SECRET_PATTERNS = [
 
 
 def _source_files() -> list:
-    return [
+    files = [
         p for p in PROJECT_ROOT.rglob("*.py")
         if not any(part in SKIP_DIRS for part in p.parts)
     ]
+    # 框架通用认证层读 AUTH_CACHE_DIR/AUTH_STORAGE_REFRESH 等配置键——读取点
+    # 在框架包内而非用例栈，必须纳入扫描面，否则 A2 会把已文档化的真键误报僵尸、
+    # A1 又永远盖不住"框架读了模板没有的键"这类真漂移
+    framework_auth = PROJECT_ROOT.parent.parent / "test_framework" / "core" / "auth"
+    if framework_auth.is_dir():
+        files.extend(framework_auth.rglob("*.py"))
+    return files
 
 
 def _read_keys() -> Set[str]:
