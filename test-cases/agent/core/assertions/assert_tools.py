@@ -2,6 +2,16 @@
 
 论文场景专属断言与常量（期望章节/要点/工具策略/PDF 匹配/轨迹评分报告/数据点校验）
 已下沉至 test_cases/paper_interpret/paper_asserts.py，本模块保持业务无关。
+
+职责边界与拆分路标（未来按此边界拆，勿为拆而拆）：
+    本文件当前含三类职责，各自内聚：
+    1. trace 提取/解析：extract_tool_calls*、extract_*_events 等（从 SSE chunks 还原执行轨迹）；
+    2. 断言：assert_* 系列（对轨迹/输出做确定性校验）；
+    3. 报告：AssertReporter（断言过程的格式化输出与计数）。
+    拆分触发器（满足其一才拆，不因行数拆）：
+    - 出现第二个非 paper 场景需复用 trace 提取 → 抽 core/trace/（trace_model/parser/normalizer/validator）；
+    - 出现第二类断言族（如 security/state）→ 按 family 拆 assertions/；
+    - AssertReporter 被断言以外的模块消费 → 独立为 reporting 模块。
 """
 import json  # 解析 OpenAI 格式 tool_calls 的 arguments JSON 字符串
 import re  # 正则表达式：解析 Markdown 标题与引用标记
@@ -1332,6 +1342,281 @@ def assert_write_file_non_empty(
         "total_writes": len(write_calls),
         "valid_writes": valid_count,
         "content_lengths": content_lengths,
+    }
+
+
+# ======================================================================
+# 读取覆盖率与计划骨架断言：基于注入大纲 + read_file 行区间
+# ======================================================================
+
+# 上传上下文块标签：中间件现发 <current_uploads>，兼容旧标签 <uploaded_files>
+UPLOAD_CONTEXT_TAGS = ("<current_uploads>", "<uploaded_files>")
+# 大纲行格式：L{行号}: {标题}（被测侧 uploads_middleware 注入 human message）
+_OUTLINE_LINE_RE = re.compile(r"^\s*L(\d+):\s*(.+?)\s*$")
+# read_file 截断标记中的总行数（从行 1 读取形态："... of {total} lines ..."）
+_TOTAL_LINES_RE = re.compile(r"of (\d+) lines")
+
+
+def _to_int(value: Any, default: int) -> int:
+    """best-effort 转 int：非法值回退 default（工具参数可能为字符串/缺失）。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def extract_upload_outline(blocks: List[SseChunk]) -> List[Dict[str, Any]]:
+    """从 human message 的上传上下文块解析文档大纲（章节名 + 起始行号）。
+
+    被测侧中间件把 <current_uploads> 块前置注入最后一条 HumanMessage，内含
+    "L{行号}: {标题}" 形式的大纲行。该大纲是"阅读规划"的参照系：把 read_file
+    行区间映射到章节，用于读取覆盖率判定（业务无关，不依赖任何专属词表）。
+
+    Returns:
+        [{line, title}, ...] 按行号升序；未找到上传块或无大纲时返回空列表。
+    """
+    for block in blocks:
+        if block.get("event") not in ("values", "messages", "messages-tuple"):
+            continue
+        data = block.get("data")
+        candidates: List[Any] = []
+        if isinstance(data, dict):
+            candidates = data.get("messages") or []
+        elif isinstance(data, list):
+            candidates = data
+        for msg in candidates:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            text = content if isinstance(content, str) else ""
+            if not text and isinstance(content, list):
+                text = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            if not any(tag in text for tag in UPLOAD_CONTEXT_TAGS):
+                continue
+            outline = []
+            for line in text.splitlines():
+                m = _OUTLINE_LINE_RE.match(line)
+                if m:
+                    outline.append({"line": int(m.group(1)), "title": m.group(2)})
+            if outline:
+                outline.sort(key=lambda e: e["line"])
+                return outline
+    return []
+
+
+def extract_read_ranges(blocks: List[SseChunk]) -> List[Dict[str, Any]]:
+    """提取 read_file 调用的行区间（阅读计划的执行记录）。
+
+    read_file 参数为 start_line/end_line；两者均缺省视为整文件读取
+    （full_read=True，区间由调用方按总行数补齐为 [1, total]）。
+
+    Returns:
+        [{path, start, end, full_read, result}, ...]；end=None 表示读到文件尾。
+    """
+    ranges = []
+    for tc in extract_tool_calls_from_messages(blocks):
+        name = (tc.get("name") or "").lower()
+        if "read_file" not in name:
+            continue
+        args = tc.get("args")
+        if not isinstance(args, dict):
+            args = _parse_tool_args(args)
+        path = ""
+        for key in PATH_PARAM_KEYS:
+            val = args.get(key)
+            if isinstance(val, str) and val:
+                path = val
+                break
+        start_raw = args.get("start_line")
+        end_raw = args.get("end_line")
+        full_read = start_raw is None and end_raw is None
+        start = _to_int(start_raw, 1)
+        end = _to_int(end_raw, -1) if end_raw is not None else None
+        if end is not None and end < 1:
+            end = None
+        ranges.append({
+            "path": path,
+            "start": max(start, 1),
+            "end": end,
+            "full_read": full_read,
+            "result": tc.get("result", "") or "",
+        })
+    return ranges
+
+
+def resolve_total_lines(
+    read_ranges: List[Dict[str, Any]],
+    outline: List[Dict[str, Any]],
+) -> tuple:
+    """推断文档总行数，返回 (total_lines, source)。
+
+    优先级：整读结果行数 > 从行 1 读取的截断标记 > 大纲末行/最大 end 回退。
+    回退值会低估总行数，仅用于软判据（B/C），硬判据 A 不依赖总行数。
+    """
+    for r in read_ranges:  # 1) 整文件读取：返回内容行数即总行数
+        if r["full_read"] and r["result"]:
+            text = r["result"]
+            return text.count("\n") + (1 if not text.endswith("\n") else 0), "full_read"
+    for r in read_ranges:  # 2) 从行 1 开始的读取，截断标记含 "of {total} lines"
+        if r["start"] == 1 and r["result"]:
+            m = _TOTAL_LINES_RE.search(r["result"])
+            if m:
+                return int(m.group(1)), "truncation_marker"
+    ends = [r["end"] for r in read_ranges if r["end"]]  # 3) 回退估计
+    outline_lines = [e["line"] for e in outline]
+    return max(ends + outline_lines + [0]), "estimated"
+
+
+def _merge_intervals(intervals: List[tuple]) -> List[tuple]:
+    """合并重叠/相邻行区间，返回升序不相交区间列表。"""
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [list(ordered[0])]
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [(m[0], m[1]) for m in merged]
+
+
+def compute_read_coverage(
+    blocks: List[SseChunk],
+    summary_text: str,
+    min_ratio: float = 0.0,
+    tail_ratio: float = 0.0,
+) -> Dict[str, Any]:
+    """汇总读取覆盖率三判据所需数据（不抛异常，硬/软由调用方决定）。
+
+    判据 A（声称即读到）：summary 中出现的大纲章节标题，其行区间必须与
+        read_file 区间并集有交叠；uncovered_claimed 非空即"说了却没读"。
+    判据 B（覆盖率过线）：并集长度 / 总行数 >= min_ratio。
+    判据 C（够到后段）：max end_line / 总行数 >= tail_ratio（防只读开头）。
+    不要求逐段读满全文：中间大段未读属选择性阅读，合法。
+
+    Returns:
+        {outline, read_ranges, union, claimed, uncovered_claimed, coverage_ratio,
+         tail_ratio_actual, max_end, total_lines, total_source, coverage_ok, tail_ok}
+    """
+    outline = extract_upload_outline(blocks)
+    read_ranges = extract_read_ranges(blocks)
+    total_lines, total_source = resolve_total_lines(read_ranges, outline)
+
+    intervals = []
+    for r in read_ranges:
+        if r["full_read"]:
+            intervals.append((1, total_lines or 1))
+        else:
+            end = r["end"] if r["end"] else (total_lines or r["start"])
+            intervals.append((r["start"], end))
+    union = _merge_intervals(intervals)
+    union_len = sum(e - s + 1 for s, e in union)
+    max_end = max([e for _, e in union], default=0)
+
+    norm_summary = re.sub(r"\s+", "", (summary_text or "")).lower()
+    claimed: List[str] = []
+    uncovered: List[Dict[str, Any]] = []
+    for i, entry in enumerate(outline):
+        sec_start = entry["line"]
+        sec_end = (outline[i + 1]["line"] - 1) if i + 1 < len(outline) else (total_lines or sec_start)
+        title_norm = re.sub(r"\s+", "", entry["title"]).lower()
+        if title_norm and title_norm in norm_summary:
+            claimed.append(entry["title"])
+            if not any(s <= sec_end and e >= sec_start for s, e in union):
+                uncovered.append({"title": entry["title"], "range": [sec_start, sec_end]})
+
+    coverage_ratio = (union_len / total_lines) if total_lines else None
+    tail_actual = (max_end / total_lines) if total_lines else None
+    return {
+        "outline": outline,
+        "read_ranges": read_ranges,
+        "union": union,
+        "claimed": claimed,
+        "uncovered_claimed": uncovered,
+        "coverage_ratio": coverage_ratio,
+        "tail_ratio_actual": tail_actual,
+        "max_end": max_end,
+        "total_lines": total_lines,
+        "total_source": total_source,
+        "coverage_ok": (coverage_ratio is None) or (coverage_ratio >= min_ratio),
+        "tail_ok": (tail_actual is None) or (tail_actual >= tail_ratio),
+    }
+
+
+def assert_read_coverage(
+    blocks: List[SseChunk],
+    summary_text: str,
+    min_ratio: float = 0.0,
+    tail_ratio: float = 0.0,
+) -> Dict[str, Any]:
+    """断言判据 A：总结声称的章节必须被 read_file 行区间覆盖（硬断言）。
+
+    只判"读的范围配不配得上总结"，不要求逐段读满全文。B/C 两判据不在此硬判，
+    由调用方读取返回值按软断言记录。无大纲或无 read_file 时不硬判（交调用方
+    记 info，避免误伤无标题文档/路径 B）。
+    """
+    report = compute_read_coverage(blocks, summary_text, min_ratio, tail_ratio)
+    if not report["outline"] or not report["read_ranges"]:
+        return report
+    assert not report["uncovered_claimed"], (
+        f"读取覆盖率校验失败：总结声称以下章节但 read_file 从未覆盖其行区间："
+        f"{[(u['title'], u['range']) for u in report['uncovered_claimed']]}。"
+        f"读取并集={report['union']}，大纲章节数={len(report['outline'])}。"
+        f"可能原因：Agent 未读该章即凭开头预览编造内容。"
+    )
+    return report
+
+
+def assert_plan_skeleton(blocks: List[SseChunk]) -> Dict[str, Any]:
+    """断言计划骨架：一旦出现 write_file，必须先有 read_file（先读后写）。
+
+    read 必需已由必经节点断言覆盖；write 为可选（存在不写文件、直接经 SSE
+    流输出的合法路径）。本断言只禁"未读先写"。
+
+    Returns:
+        {read_count, write_count, violated}
+    """
+    calls = sorted(extract_tool_calls_from_messages(blocks), key=lambda c: c.get("ts_ms") or 0)
+    reads = [c for c in calls if "read_file" in (c.get("name") or "").lower()]
+    writes = [c for c in calls if "write_file" in (c.get("name") or "").lower()]
+    violated = bool(writes) and (
+        not reads or (reads[0].get("ts_ms") or 0) > (writes[0].get("ts_ms") or 0)
+    )
+    assert not violated, (
+        f"计划骨架校验失败：write_file 出现在 read_file 之前（未读先写）。"
+        f"read 次数={len(reads)}，write 次数={len(writes)}。"
+    )
+    return {"read_count": len(reads), "write_count": len(writes), "violated": violated}
+
+
+def assert_no_delegation(
+    blocks: List[SseChunk],
+    delegate_tool_names: List[str],
+) -> Dict[str, Any]:
+    """断言未发生子代理委派：无委派工具调用且无 task 生命周期事件。
+
+    delegate_tool_names 由调用方按业务传入（如文献解读传 ["task"]）；出现委派
+    即规划偏离。是否硬判由调用方决定（委派在某些场景可能合法，宜先软报）。
+
+    Returns:
+        {delegate_tool_calls, task_events, violated}
+    """
+    names_lower = [n.lower() for n in delegate_tool_names]
+    calls = extract_tool_calls_from_messages(blocks)
+    delegate_calls = [
+        c for c in calls if (c.get("name") or "").strip().lower() in names_lower
+    ]
+    task_events = extract_task_events(blocks)
+    violated = bool(delegate_calls) or bool(task_events)
+    assert not violated, (
+        f"委派校验失败：检测到子代理委派。委派工具调用={len(delegate_calls)}，"
+        f"task 生命周期事件={len(task_events)}。"
+    )
+    return {
+        "delegate_tool_calls": len(delegate_calls),
+        "task_events": len(task_events),
+        "violated": violated,
     }
 
 
