@@ -101,6 +101,21 @@ READ_COVERAGE_MIN_RATIO_PAPER = 0.30
 READ_TAIL_MIN_RATIO_PAPER = 0.70
 
 
+# ════════════════════════════════════════════════════════════
+#  任务完成核销：产物类工具及其成功回执文案（源码契约逐字录入）
+# ════════════════════════════════════════════════════════════
+
+# 文案来源 uniplore-agent-orchestrator：
+#   write_file → sandbox/tools.py write_file_tool，成功唯一返回 "OK"；
+#   present_files → tools/builtins/present_file_tool.py，成功返回
+#   "Successfully presented files"。失败回执一律以 "Error: " 开头。
+# 产物落盘是可选路径：未出现的工具不判，出现则回执必须在成功文案内。
+ARTIFACT_SUCCESS_TEXTS_PAPER = {
+    "write_file": ("OK",),
+    "present_files": ("Successfully presented files",),
+}
+
+
 # ════════════════════════════════════════════════════════════════
 #  工具参数校验：read_file 文件名匹配上传的 PDF
 # ════════════════════════════════════════════════════════════════

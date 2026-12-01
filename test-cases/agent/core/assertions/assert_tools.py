@@ -1619,6 +1619,108 @@ def assert_no_delegation(
     }
 
 
+def check_tool_receipt_pairing(blocks: List[SseChunk]) -> Dict[str, Any]:
+    """任务完成·回执配对：每个工具调用都应有对应返回（tool result）。
+
+    values 快照里 AI 消息的 tool_calls 与紧随其后的 ToolMessage 按
+    tool_call_id 精确配对；点了没人应即执行中断过——即使 SSE 流正常收尾、
+    最终回答完整，输出层也看不见这类半路失败。回执内容以调用挂载的
+    result 字段为准（实测从 id 索引取 result 键可能为空）。
+
+    Returns:
+        {total_calls, unpaired: [{id, name}], paired}
+    """
+    calls = extract_tool_calls_from_messages(blocks)
+    receipt_index = extract_tool_results(blocks)
+    unpaired: List[Dict[str, Any]] = []
+    for c in calls:
+        cid = c.get("tool_call_id") or c.get("id")
+        has_receipt = bool(cid) and (cid in receipt_index)
+        if not has_receipt and c.get("result") is not None:
+            has_receipt = True
+        if not has_receipt:
+            unpaired.append({"id": cid, "name": c.get("name")})
+    return {"total_calls": len(calls), "unpaired": unpaired, "paired": not unpaired}
+
+
+def check_artifact_receipts(
+    blocks: List[SseChunk],
+    success_texts: Dict[str, Any],
+    error_prefix: str = "Error:",
+) -> Dict[str, Any]:
+    """任务完成·产物回执核销：产物类工具的返回内容须符合服务端成功契约。
+
+    区别于参数校验：发起过写动作不等于写成功，必须看回执。产物落盘是
+    可选路径：名单内工具未出现时 checked=0，调用方应跳过而非判红。
+
+    同目标以末次回执为准：同一工具对同一目标（path/filepaths 参数）先败后
+    重试成功的，早期失败记入 recovered 不计红——真实轨迹实证服务端门控拦截
+    后 agent 会自行重读重试，重试成功即最终交付无损失。
+
+    Args:
+        success_texts: {工具名小写: 成功回执文本序列}，由调用方按被测产品的
+            源码契约提供（本函数不内置任何业务成功文案）。判定五态：
+            回执等于成功文本→ok；以 error_prefix 开头且同目标后续无成功→failed
+            （服务端显式失败）；以 error_prefix 开头但同目标后续成功→recovered；
+            非空但不在契约内→unknown（版本漂移信号）；缺失→missing。
+
+    Returns:
+        {checked, ok, failed, recovered, unknown, missing, all_ok}
+    """
+    calls = extract_tool_calls_from_messages(blocks)
+    checked = 0
+    ok = 0
+    failed: List[Dict[str, Any]] = []
+    recovered: List[Dict[str, Any]] = []
+    unknown: List[Dict[str, Any]] = []
+    missing: List[Dict[str, Any]] = []
+    items: List[tuple] = []  # (目标键, 判定态, 条目)，按调用时序排列
+    for c in calls:
+        name = (c.get("name") or "").strip().lower()
+        if name not in success_texts:
+            continue
+        checked += 1
+        receipt = c.get("result")
+        head = str(receipt)[:80] if receipt is not None else None
+        args = c.get("args") if isinstance(c.get("args"), dict) else {}
+        target = ""
+        for key in ("path", "file_path", "filepaths"):
+            val = args.get(key)
+            if isinstance(val, str) and val:
+                target = val
+                break
+            if isinstance(val, list) and val:
+                target = "|".join(str(v) for v in val)
+                break
+        entry = {"name": name, "id": c.get("tool_call_id") or c.get("id"), "head": head}
+        text = str(receipt).strip() if receipt is not None else ""
+        if not text:
+            missing.append(entry)
+        elif any(text == str(s).strip() for s in success_texts[name]):
+            ok += 1
+            items.append(((name, target), "ok", entry))
+        elif text.startswith(error_prefix):
+            items.append(((name, target), "failed", entry))
+        else:
+            unknown.append(entry)
+    # 每个目标只看末次回执：败→成→败 仍算失败，败→成 才算自愈
+    last_verdict: Dict[tuple, str] = {}
+    for key, verdict, _e in items:
+        last_verdict[key] = verdict
+    for key, verdict, entry in items:
+        if verdict == "failed":
+            (recovered if last_verdict[key] == "ok" else failed).append(entry)
+    return {
+        "checked": checked,
+        "ok": ok,
+        "failed": failed,
+        "recovered": recovered,
+        "unknown": unknown,
+        "missing": missing,
+        "all_ok": checked > 0 and not (failed or unknown or missing),
+    }
+
+
 # ======================================================================
 # 断言日志格式化输出：提供清晰的期望/实际/结果/原因说明
 # ======================================================================

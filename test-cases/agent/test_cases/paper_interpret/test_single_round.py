@@ -45,6 +45,8 @@ from core.assertions.assert_tools import (  # 通用断言工具（core 层，�
     assert_no_delegation,  # 计划骨架：不应委派子代理（委派工具名由 paper_asserts 提供）
     assert_no_forbidden_tools,  # 轨迹评分器：禁止工具检测（列表由 paper_asserts 提供）
     assert_plan_skeleton,  # 计划骨架：write_file 必须先于 read_file
+    check_artifact_receipts,  # 任务完成：产物类工具回执核销（成功文案由 paper_asserts 提供）
+    check_tool_receipt_pairing,  # 任务完成：工具调用与回执配对完整
     compute_read_coverage,  # 读取覆盖率：整体覆盖率/尾部覆盖两判据数据
     assert_sse_complete,
     assert_sse_integrity,  # 组合断言：SSE 完整性验证 + 报告器记录
@@ -62,6 +64,7 @@ from core.assertions.assert_tools import (  # 通用断言工具（core 层，�
 )
 from test_cases.paper_interpret.paper_asserts import (  # 论文场景业务断言与常量（已从 core 下沉）
     ALLOWED_TOOLS_PAPER,  # 轨迹评分器：论文场景允许工具白名单
+    ARTIFACT_SUCCESS_TEXTS_PAPER,  # 任务完成：产物工具成功回执源码契约文案
     DELEGATE_TOOLS_PAPER,  # 计划骨架：论文场景不应委派的子代理工具
     FIRST_QUESTION_KEY_POINTS,  # 首次提问的要点定义
     FOLLOW_UP_SEMANTIC_SECTIONS,
@@ -150,7 +153,7 @@ class TestSingleRound:
             )
 
             # 初始化断言报告器
-            reporter = AssertReporter("文献解读首次提问", total=24)
+            reporter = AssertReporter("文献解读首次提问", total=26)
             # 提前提取工具调用（确保断言失败时产物仍能保存）
             tool_calls_from_msg = extract_tool_calls_from_messages(chunks)
             tool_calls_from_events = []
@@ -612,6 +615,41 @@ class TestSingleRound:
                     passed=False,
                     reason="发生意外子代理委派（白名单未含 task，先软报告警）",
                     soft=True,
+                )
+
+            # ── 断言 7i：任务完成核销（回执配对 + 产物回执，判据源自服务端源码契约）──
+            pairing = check_tool_receipt_pairing(chunks)
+            reporter.check(
+                name="任务完成·工具回执配对",
+                expect="每个工具调用都有对应返回",
+                actual=(
+                    f"共 {pairing['total_calls']} 次调用，无回执 {len(pairing['unpaired'])} 次"
+                    + (f"（{[u['name'] for u in pairing['unpaired']]}）" if pairing["unpaired"] else "")
+                ),
+                passed=pairing["paired"],
+                reason="存在点了没人应的调用，执行可能半路中断过" if not pairing["paired"] else "",
+                soft=True,  # 软断言：33 条真实轨迹零悬空，待多篇复验后升硬
+            )
+            artifact = check_artifact_receipts(chunks, ARTIFACT_SUCCESS_TEXTS_PAPER)
+            if artifact["checked"]:
+                bad = artifact["failed"] + artifact["unknown"] + artifact["missing"]
+                reporter.check(
+                    name="任务完成·产物回执核销",
+                    expect="write_file/present_files 回执等于服务端成功契约文案",
+                    actual=(
+                        f"核验 {artifact['checked']} 份回执：成功 {artifact['ok']}、"
+                        f"自愈 {len(artifact['recovered'])}、显式失败 {len(artifact['failed'])}、"
+                        f"契约外 {len(artifact['unknown'])}、缺失 {len(artifact['missing'])}"
+                        + (f"；异常回执：{[b['head'] for b in bad[:3]]}" if bad else "")
+                    ),
+                    passed=not bad,
+                    reason="产物交付失败或回执形态超出源码契约（可能是服务端改版）" if bad else "",
+                    soft=True,  # 软断言：防回执文案改版误伤；failed(Error: 前缀)部分理论可硬判，稳定后拆
+                )
+            else:
+                reporter.info(
+                    "任务完成·产物回执核销",
+                    "未出现产物类工具调用（SSE 直出合法形态），跳过",
                 )
 
             # ── 轨迹评分报告（汇总四项轨迹检查结果，落盘 JSON）──
