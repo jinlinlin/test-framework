@@ -211,7 +211,19 @@ class AgentBehaviorEngine(BaseEngine):
 
         Returns:
             与入参顺序一致的测试结果列表。
+
+        Raises:
+            ValueError: cases 为空或存在缺少 node_id 的用例。
         """
+        # ── 防御校验：空用例不得触发全量执行 ──
+        if not cases:
+            raise ValueError("测试计划不能为空：cases 列表长度为 0，拒绝执行 pytest")
+        missing_node_id = [c.id for c in cases if not c.config.get("node_id")]
+        if missing_node_id:
+            raise ValueError(
+                f"以下用例缺少 node_id，无法映射到 pytest 用例: {missing_node_id}"
+            )
+
         if self._artifacts_dir is None:
             await self.setup(TargetSystem(id="", name=""))
         assert self._artifacts_dir is not None
@@ -219,21 +231,48 @@ class AgentBehaviorEngine(BaseEngine):
         cases_dir = Path(self._cfg.get("cases_dir", "test-cases/agent"))
         node_ids = [c.config.get("node_id") for c in cases if c.config.get("node_id")]
         junit_path = self._artifacts_dir / "junit.xml"
-        cmd = self._build_pytest_command(node_ids or None, str(junit_path))
+        cmd = self._build_pytest_command(node_ids, str(junit_path))
 
         env = os.environ.copy()
         env["AGENT_TARGET_URL"] = str(self._cfg.get("target_url", ""))
+        timeout_sec = self._cfg.get("pytest", {}).get("timeout", 1800)
 
         started = time.monotonic()
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            cmd,
-            cwd=str(cases_dir),
-            capture_output=True,
-            text=True,
-            timeout=self._cfg.get("pytest", {}).get("timeout", 1800),
-            env=env,
-        )
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                cwd=str(cases_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            # ── 超时收口：生成 ERROR 结果而非向外抛异常 ──
+            elapsed = time.monotonic() - started
+            logger.error(
+                f"pytest 子进程超时（>{timeout_sec}s），已耗时 {elapsed:.1f}s"
+            )
+            stdout_tail = ((exc.stdout or b"").decode(errors="replace")
+                           if isinstance(exc.stdout, bytes) else (exc.stdout or ""))[-500:]
+            stderr_tail = ((exc.stderr or b"").decode(errors="replace")
+                           if isinstance(exc.stderr, bytes) else (exc.stderr or ""))[-500:]
+            error_msg = (
+                f"pytest 执行超时（>{timeout_sec}s）。"
+                f" stdout尾: {stdout_tail.strip()[-200:]}"
+                f" stderr尾: {stderr_tail.strip()[-200:]}"
+            )
+            return [
+                TestResult(
+                    case_id=c.id,
+                    status=TestStatus.ERROR,
+                    message=error_msg,
+                    duration=elapsed / max(len(cases), 1),
+                )
+                for c in cases
+            ]
+
         elapsed = time.monotonic() - started
         logger.info(
             f"pytest 退出码={proc.returncode} 耗时={elapsed:.1f}s 输出尾行: "
