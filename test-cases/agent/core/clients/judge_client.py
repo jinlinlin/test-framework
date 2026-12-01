@@ -267,10 +267,15 @@ class JudgeClient:
                 "degraded": True,
                 "degraded_reason": f"声明验证调用失败：{verify_error}",
             }
-        supported = sum(1 for c in verification if c.get("verdict") == "supported")
+        # located=False 的声明不计入分子：原文中找不到证据 → 不算"有证据支持"
+        # （即使 LLM 凭自身知识判了 supported，也不代表忠实于参考原文）
+        supported = sum(
+            1 for c in verification
+            if c.get("verdict") == "supported" and c.get("located", True)
+        )
         # 结构性无法定位的声明数（中文声明 + 英文原文且无 ASCII 术语）：
         # 它们计入分母（口径不变，宁严勿宽），但必须在理由里单独披露，
-        # 否则 unknown 会被误读为“原文不支持”而冤枉回答
+        # 否则 unknown 会被误读为"原文不支持"而冤枉回答
         unlocated = sum(1 for c in verification if not c.get("located", True))
         ratio = supported / len(claims) if claims else 0.0
         faithfulness_score = round(1.0 + ratio * 4.0, 1)  # 0-1 → 1-5
