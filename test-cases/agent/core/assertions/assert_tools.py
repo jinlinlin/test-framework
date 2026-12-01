@@ -1448,23 +1448,29 @@ def resolve_total_lines(
     read_ranges: List[Dict[str, Any]],
     outline: List[Dict[str, Any]],
 ) -> tuple:
-    """推断文档总行数，返回 (total_lines, source)。
+    """推断文档总行数的可靠下界，返回 (total_lines, source)。
 
-    优先级：整读结果行数 > 从行 1 读取的截断标记 > 大纲末行/最大 end 回退。
-    回退值会低估总行数，仅用于软判据（B/C），硬判据 A 不依赖总行数。
+    下列每个信号都是真实行数的**下界**，取最大值最稳健：
+    - 每次 read 的实际 end（读到第几行）；
+    - full_read 结果的实际行数（注意：read_file 会截断大文件输出，
+      故 full_read 返回行数不等于整文件，仅是一个下界）；
+    - 截断标记中的 "of {N} lines"（从行 1 读取且被截断时给出文件总行数）；
+    - 大纲最后一个标题的行号（该章之后仍有正文，故为下界）。
+
+    取最大下界可保证 coverage_ratio / tail_ratio 恒 ≤ 1；若真实总行数更大，
+    只会轻微高估覆盖率（偏宽松），不会误判为超覆盖。硬判据 A 不依赖本值。
     """
-    for r in read_ranges:  # 1) 整文件读取：返回内容行数即总行数
-        if r["full_read"] and r["result"]:
-            text = r["result"]
-            return text.count("\n") + (1 if not text.endswith("\n") else 0), "full_read"
-    for r in read_ranges:  # 2) 从行 1 开始的读取，截断标记含 "of {total} lines"
-        if r["start"] == 1 and r["result"]:
-            m = _TOTAL_LINES_RE.search(r["result"])
-            if m:
-                return int(m.group(1)), "truncation_marker"
-    ends = [r["end"] for r in read_ranges if r["end"]]  # 3) 回退估计
-    outline_lines = [e["line"] for e in outline]
-    return max(ends + outline_lines + [0]), "estimated"
+    candidates: List[int] = []
+    for r in read_ranges:
+        if r["end"]:
+            candidates.append(r["end"])
+        text = r["result"] or ""
+        if r["full_read"] and text:
+            candidates.append(text.count("\n") + (1 if not text.endswith("\n") else 0))
+        for m in _TOTAL_LINES_RE.findall(text):
+            candidates.append(int(m))
+    candidates.extend(e["line"] for e in outline)
+    return (max(candidates) if candidates else 0), "lower_bound"
 
 
 def _merge_intervals(intervals: List[tuple]) -> List[tuple]:
@@ -1491,6 +1497,8 @@ def compute_read_coverage(
 
     判据 A（声称即读到）：summary 中出现的大纲章节标题，其行区间必须与
         read_file 区间并集有交叠；uncovered_claimed 非空即"说了却没读"。
+        仅保留计算供诊断展示：英文 PDF 转 md 后注入大纲常只含附录表头，
+        正文章节进不了大纲，该判据无可靠信号，业务用例不接线。
     判据 B（覆盖率过线）：并集长度 / 总行数 >= min_ratio。
     判据 C（够到后段）：max end_line / 总行数 >= tail_ratio（防只读开头）。
     不要求逐段读满全文：中间大段未读属选择性阅读，合法。
@@ -1500,13 +1508,27 @@ def compute_read_coverage(
          tail_ratio_actual, max_end, total_lines, total_source, coverage_ok, tail_ok}
     """
     outline = extract_upload_outline(blocks)
+    # 大纲去重：同一行号可能被重复注入（实测真实轨迹会出现），
+    # 不去重会产生倒置/零宽章节区间，造成覆盖率判定误报。
+    _seen_lines = set()
+    outline = [
+        e for e in outline
+        if not (e["line"] in _seen_lines or _seen_lines.add(e["line"]))
+    ]
     read_ranges = extract_read_ranges(blocks)
     total_lines, total_source = resolve_total_lines(read_ranges, outline)
 
     intervals = []
     for r in read_ranges:
         if r["full_read"]:
-            intervals.append((1, total_lines or 1))
+            # read_file 会截断大文件输出：full_read 实际返回行数取结果行数，
+            # 不能想当然当作 [1, total]，否则会高估覆盖率。结果缺失时才回退 total。
+            text = r["result"] or ""
+            if text:
+                lines = text.count("\n") + (1 if not text.endswith("\n") else 0)
+                intervals.append((1, max(lines, 1)))
+            else:
+                intervals.append((1, total_lines or 1))
         else:
             end = r["end"] if r["end"] else (total_lines or r["start"])
             intervals.append((r["start"], end))
@@ -1520,6 +1542,7 @@ def compute_read_coverage(
     for i, entry in enumerate(outline):
         sec_start = entry["line"]
         sec_end = (outline[i + 1]["line"] - 1) if i + 1 < len(outline) else (total_lines or sec_start)
+        sec_end = max(sec_end, sec_start)  # 钳位：避免重复行号导致的倒置区间
         title_norm = re.sub(r"\s+", "", entry["title"]).lower()
         if title_norm and title_norm in norm_summary:
             claimed.append(entry["title"])
@@ -1544,30 +1567,6 @@ def compute_read_coverage(
     }
 
 
-def assert_read_coverage(
-    blocks: List[SseChunk],
-    summary_text: str,
-    min_ratio: float = 0.0,
-    tail_ratio: float = 0.0,
-) -> Dict[str, Any]:
-    """断言判据 A：总结声称的章节必须被 read_file 行区间覆盖（硬断言）。
-
-    只判"读的范围配不配得上总结"，不要求逐段读满全文。B/C 两判据不在此硬判，
-    由调用方读取返回值按软断言记录。无大纲或无 read_file 时不硬判（交调用方
-    记 info，避免误伤无标题文档/路径 B）。
-    """
-    report = compute_read_coverage(blocks, summary_text, min_ratio, tail_ratio)
-    if not report["outline"] or not report["read_ranges"]:
-        return report
-    assert not report["uncovered_claimed"], (
-        f"读取覆盖率校验失败：总结声称以下章节但 read_file 从未覆盖其行区间："
-        f"{[(u['title'], u['range']) for u in report['uncovered_claimed']]}。"
-        f"读取并集={report['union']}，大纲章节数={len(report['outline'])}。"
-        f"可能原因：Agent 未读该章即凭开头预览编造内容。"
-    )
-    return report
-
-
 def assert_plan_skeleton(blocks: List[SseChunk]) -> Dict[str, Any]:
     """断言计划骨架：一旦出现 write_file，必须先有 read_file（先读后写）。
 
@@ -1577,17 +1576,17 @@ def assert_plan_skeleton(blocks: List[SseChunk]) -> Dict[str, Any]:
     Returns:
         {read_count, write_count, violated}
     """
-    calls = sorted(extract_tool_calls_from_messages(blocks), key=lambda c: c.get("ts_ms") or 0)
-    reads = [c for c in calls if "read_file" in (c.get("name") or "").lower()]
-    writes = [c for c in calls if "write_file" in (c.get("name") or "").lower()]
-    violated = bool(writes) and (
-        not reads or (reads[0].get("ts_ms") or 0) > (writes[0].get("ts_ms") or 0)
-    )
+    calls = extract_tool_calls_from_messages(blocks)
+    # 工具调用列表按消息出现顺序即时间顺序；ts_ms 在同一 values 快照内相等，
+    # 不能用来判先后，故用列表位置。
+    read_idx = [i for i, c in enumerate(calls) if "read_file" in (c.get("name") or "").lower()]
+    write_idx = [i for i, c in enumerate(calls) if "write_file" in (c.get("name") or "").lower()]
+    violated = bool(write_idx) and (not read_idx or min(read_idx) > min(write_idx))
     assert not violated, (
         f"计划骨架校验失败：write_file 出现在 read_file 之前（未读先写）。"
-        f"read 次数={len(reads)}，write 次数={len(writes)}。"
+        f"read 次数={len(read_idx)}，write 次数={len(write_idx)}。"
     )
-    return {"read_count": len(reads), "write_count": len(writes), "violated": violated}
+    return {"read_count": len(read_idx), "write_count": len(write_idx), "violated": violated}
 
 
 def assert_no_delegation(

@@ -42,7 +42,10 @@ from core.assertions.assert_tools import (  # 通用断言工具（core 层，�
     assert_llm_called,
     assert_md_sections_semantic,
     assert_must_pass_tools,  # 轨迹评分器：必经节点匹配（列表由 paper_asserts 提供）
+    assert_no_delegation,  # 计划骨架：不应委派子代理（委派工具名由 paper_asserts 提供）
     assert_no_forbidden_tools,  # 轨迹评分器：禁止工具检测（列表由 paper_asserts 提供）
+    assert_plan_skeleton,  # 计划骨架：write_file 必须先于 read_file
+    compute_read_coverage,  # 读取覆盖率：整体覆盖率/尾部覆盖两判据数据
     assert_sse_complete,
     assert_sse_integrity,  # 组合断言：SSE 完整性验证 + 报告器记录
     assert_tool_called,
@@ -59,11 +62,14 @@ from core.assertions.assert_tools import (  # 通用断言工具（core 层，�
 )
 from test_cases.paper_interpret.paper_asserts import (  # 论文场景业务断言与常量（已从 core 下沉）
     ALLOWED_TOOLS_PAPER,  # 轨迹评分器：论文场景允许工具白名单
+    DELEGATE_TOOLS_PAPER,  # 计划骨架：论文场景不应委派的子代理工具
     FIRST_QUESTION_KEY_POINTS,  # 首次提问的要点定义
     FOLLOW_UP_SEMANTIC_SECTIONS,
     FORBIDDEN_TOOLS_PAPER,  # 轨迹评分器：论文场景禁止工具
     INTERPRET_SEMANTIC_SECTIONS,
     MUST_PASS_TOOLS_PAPER,  # 轨迹评分器：论文场景必经工具
+    READ_COVERAGE_MIN_RATIO_PAPER,  # 读取覆盖率：整体覆盖率软阈值
+    READ_TAIL_MIN_RATIO_PAPER,  # 读取覆盖率：尾部覆盖软阈值
     assert_read_file_matches_pdf,  # 工具参数校验：read_file 文件名匹配
     generate_trajectory_report,  # 轨迹评分器：汇总报告
     verify_data_points,  # 内容正确性：关键数据点校验
@@ -144,7 +150,7 @@ class TestSingleRound:
             )
 
             # 初始化断言报告器
-            reporter = AssertReporter("文献解读首次提问", total=20)
+            reporter = AssertReporter("文献解读首次提问", total=24)
             # 提前提取工具调用（确保断言失败时产物仍能保存）
             tool_calls_from_msg = extract_tool_calls_from_messages(chunks)
             tool_calls_from_events = []
@@ -530,6 +536,83 @@ class TestSingleRound:
                 ),
                 soft=True,  # 软断言：受 Agent 输出随机性影响，不阻断 Judge 执行
             )
+
+            # ── 断言 7g：读取覆盖率（任务规划·阅读规划：读的范围配不配得上总结）──
+            # B 覆盖率、C 尾部覆盖：软断言（WARN）。
+            # 「声称章节必须读到」判据已移除：英文 PDF 转 md 后注入大纲常只含
+            # 附录表头（Tables/Rows 等），正文章节进不了大纲，该判据恒无信号可判。
+            read_cov = compute_read_coverage(
+                chunks, verify_target,
+                min_ratio=READ_COVERAGE_MIN_RATIO_PAPER,
+                tail_ratio=READ_TAIL_MIN_RATIO_PAPER,
+            )
+            if read_cov["outline"] and read_cov["read_ranges"]:
+                cov_ratio = read_cov["coverage_ratio"]
+                reporter.check(
+                    name="读取覆盖率·整体覆盖率",
+                    expect=f"读取并集/总行数 ≥ {READ_COVERAGE_MIN_RATIO_PAPER:.0%}",
+                    actual=(
+                        f"覆盖率={cov_ratio:.0%}（总行数={read_cov['total_lines']}，"
+                        f"来源={read_cov['total_source']}）"
+                        if cov_ratio is not None else "总行数未知，跳过比率判定"
+                    ),
+                    passed=read_cov["coverage_ok"],
+                    reason="读取范围偏小，可能漏读关键章节" if not read_cov["coverage_ok"] else "",
+                    soft=True,  # 软断言：首版仅告警，阈值稳定后再升硬
+                )
+                reporter.check(
+                    name="读取覆盖率·尾部覆盖",
+                    expect=f"max end_line/总行数 ≥ {READ_TAIL_MIN_RATIO_PAPER:.0%}",
+                    actual=f"max_end={read_cov['max_end']}/总行数={read_cov['total_lines']}",
+                    passed=read_cov["tail_ok"],
+                    reason="疑似只读开头即总结" if not read_cov["tail_ok"] else "",
+                    soft=True,  # 软断言：防「只读开头」，首版仅告警
+                )
+            else:
+                reporter.info(
+                    "读取覆盖率",
+                    f"无注入大纲或无 read_file，跳过（大纲 {len(read_cov['outline'])} 章、"
+                    f"read_file {len(read_cov['read_ranges'])} 次）",
+                )
+
+            # ── 断言 7h：计划骨架与委派（先读后写 + 不委派子代理）──
+            try:
+                skeleton = assert_plan_skeleton(chunks)
+                reporter.check(
+                    name="计划骨架·先读后写",
+                    expect="一旦出现 write_file，必先有 read_file",
+                    actual=f"read={skeleton['read_count']} 次，write={skeleton['write_count']} 次",
+                    passed=True,
+                )
+            except AssertionError as e:
+                reporter.check(
+                    name="计划骨架·先读后写",
+                    expect="一旦出现 write_file，必先有 read_file",
+                    actual=str(e)[:300],
+                    passed=False,
+                    reason="未读先写：存在直接写出的可疑路径",
+                    soft=True,
+                )
+            try:
+                delegation = assert_no_delegation(chunks, DELEGATE_TOOLS_PAPER)
+                reporter.check(
+                    name="委派校验·不委派子代理",
+                    expect=f"无 {DELEGATE_TOOLS_PAPER} 委派",
+                    actual=(
+                        f"委派工具调用={delegation['delegate_tool_calls']}，"
+                        f"task 生命周期事件={delegation['task_events']}"
+                    ),
+                    passed=True,
+                )
+            except AssertionError as e:
+                reporter.check(
+                    name="委派校验·不委派子代理",
+                    expect=f"无 {DELEGATE_TOOLS_PAPER} 委派",
+                    actual=str(e)[:300],
+                    passed=False,
+                    reason="发生意外子代理委派（白名单未含 task，先软报告警）",
+                    soft=True,
+                )
 
             # ── 轨迹评分报告（汇总四项轨迹检查结果，落盘 JSON）──
             trajectory_report = generate_trajectory_report(chunks)
