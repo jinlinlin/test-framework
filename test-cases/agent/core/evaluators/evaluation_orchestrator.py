@@ -16,7 +16,7 @@ import deepeval 包——对 adapter 的依赖由调用方传入实例承接。
 import os  # 读取 USE_DEEPEVAL 开关
 from typing import Any, Dict, List, Optional  # 类型标注
 
-from core.constants import SUBJECTIVE_DIMENSIONS  # 主观 6 维词表
+from core.scoring_policy import DIMENSIONS, DEFAULT_POLICY  # 5 维词表与统一策略
 from core.evaluators.dimension_registry import (  # 路由表
     backend_for,
     resolve_registry,
@@ -160,10 +160,10 @@ class EvaluationOrchestrator:
         if not merged:
             raise EvaluationError("编排失败：judge 与 deepeval 均未产出任何维度分数")
 
-        from core.scoring import compute_average  # 延迟导入避免循环
-
-        avg_dimensions = [d for d in SUBJECTIVE_DIMENSIONS if d in merged] or None
-        merged["average"] = compute_average(merged, avg_dimensions)
+        # 走 ScoringPolicy 统一计算平均分（5 维，缺失计 0，无 reference 时豁免 faithfulness）
+        merged["average"] = round(
+            DEFAULT_POLICY.compute_score(merged, has_reference=bool(reference)) * 5.0, 1
+        )
         merged["_evaluation_backend"] = backend_map
         if deepeval_failed:
             merged["_deepeval_fallback"] = "deepeval 整体失败，已回退全 Judge"

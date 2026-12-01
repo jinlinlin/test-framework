@@ -1,12 +1,15 @@
 """裁判模型客户端：主观维度评分 + Claim-Level 忠实度验证（行业对齐）。
 
 评估架构（对齐 DeepEval FaithfulnessMetric 做法）：
-1. 主观维度（evaluate）：6 维 LLM 评分，不依赖参考原文
-   - relevance, completeness, depth, instruction_follow, format, key_concepts
+1. 主观维度（evaluate）：4 维 LLM 评分，不依赖参考原文
+   - relevance, completeness, depth, format
 2. 事实核验（evaluate_faithfulness）：Claim-Level 声明级分解
    - 从回答提取事实声明 → 在参考原文中定位对应段落 → 逐条验证
    - score = 被支持声明数 / 总声明数
 3. 综合评估（evaluate_full）：合并 1+2 的结果
+
+2026-11-30 P0 精简：原 6 维主观中 key_concepts 合并入 completeness、
+instruction_follow 合并入 relevance；原 data_accuracy 合并入 faithfulness。
 """
 import json  # 解析裁判模型返回的 JSON 评分
 import re  # 声明关键词提取（跨语言上下文定位）
@@ -81,25 +84,25 @@ class JudgeClient:
     def _build_subjective_prompt(
         self, question: str, answer: str, expected_points: Optional[List[str]] = None,
     ) -> str:
-        """构造主观维度评分 prompt（6 维，不含参考原文）。
+        """构造主观维度评分 prompt（4 维，不含参考原文）。
 
-        忠实度与数据准确性由独立的 evaluate_faithfulness() 通过
-        Claim-Level 声明级分解处理（对齐 DeepEval FaithfulnessMetric）。
-        expected_points 传入时插入「锚点要点核对」区块，裁判在 instruction_follow
+        忠实度由独立的 evaluate_faithfulness() 通过 Claim-Level 声明级分解处理
+        （对齐 DeepEval FaithfulnessMetric）。
+        expected_points 传入时插入「锚点要点核对」区块，裁判在 relevance
         维度逐条核对覆盖情况（黄金集样本的预期要点）。
         """
         anchor_block = ""
         if expected_points:
             points_text = "\n".join(f"  {i + 1}. {p}" for i, p in enumerate(expected_points))
             anchor_block = f"""
-## 锚点要点核对（instruction_follow 维度评分依据）
+## 锚点要点核对（relevance 维度评分依据）
 
-以下为该问题的标准答案要点清单，请在「指令遵循」维度评分时逐条核对 Agent 回答的覆盖情况：
+以下为该问题的标准答案要点清单，请在「相关性」维度评分时逐条核对 Agent 回答的覆盖情况：
 {points_text}
 
 核对要求：
-- 每条要点须在 details 中 instruction_follow 的 reason 里说明覆盖状态（已覆盖/部分覆盖/未覆盖）
-- 要点全部覆盖且无偏离 → instruction_follow 高分；遗漏或偏离越多 → 分越低
+- 每条要点须在 details 中 relevance 的 reason 里说明覆盖状态（已覆盖/部分覆盖/未覆盖）
+- 要点全部覆盖且无偏离 → relevance 高分；遗漏或偏离越多 → 分越低
 - 标注【拒答口径】的要点按字面核对拒答行为是否达成（如：明确表示未提及、不给出具体数值）
 """
         return f"""你是一位专业的 AI 响应质量评估专家。请根据以下评分标准，对用户问题和 Agent 回答进行打分。
@@ -108,8 +111,8 @@ class JudgeClient:
 
 {self.rubric}
 
-注意：本评估仅关注 6 个主观维度：相关性、完整性、分析深度、指令遵循、格式规范、关键概念覆盖。
-忠实度与数据准确性由独立的声明级验证模块（Claim-Level Verification）处理，请勿在本评估中打分。
+注意：本评估仅关注 4 个主观维度：相关性、完整性、分析深度、格式规范。
+忠实度由独立的声明级验证模块（Claim-Level Verification）处理，请勿在本评估中打分。
 
 ## 用户问题
 
@@ -123,8 +126,8 @@ class JudgeClient:
 
 ## 评分要求
 
-1. 严格按照评分标准的 6 个主观维度（相关性、完整性、格式、分析深度、关键概念覆盖、指令遵循）分别打分（1-5 分）。
-2. 计算 6 个维度的算术平均值作为总分（保留 1 位小数）。
+1. 严格按照评分标准的 4 个主观维度（相关性、完整性、分析深度、格式规范）分别打分（1-5 分）。
+2. 计算 4 个维度的算术平均值作为总分（保留 1 位小数）。
 3. 在 details 数组中为每个维度给出评分理由，须引用回答中的具体内容作为依据。
 4. 在 summary 字段中用 1-3 句话总结整体评价，指出主要优点与不足。
 5. **只输出 JSON，不要输出任何其他内容**。
@@ -135,10 +138,8 @@ class JudgeClient:
 {{{{
   "relevance": <1-5>,
   "completeness": <1-5>,
-  "format": <1-5>,
   "depth": <1-5>,
-  "key_concepts": <1-5>,
-  "instruction_follow": <1-5>,
+  "format": <1-5>,
   "average": <平均值，保留1位小数>,
   "details": [
     {{{{"dimension": "<维度英文名>", "reason": "<评分理由，引用具体例证>"}}}}
@@ -154,16 +155,16 @@ class JudgeClient:
         expected_points: Optional[List[str]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        """主观维度评估（6 维）：不依赖参考原文。
+        """主观维度评估（4 维）：不依赖参考原文。
 
-        评估维度：相关性、完整性、格式、分析深度、关键概念覆盖、指令遵循。
-        忠实度与数据准确性请使用 evaluate_faithfulness()。
+        评估维度：相关性、完整性、分析深度、格式规范。
+        忠实度请使用 evaluate_faithfulness()。
 
         Args:
             question: 用户问题。
             answer: Agent 回答内容。
             expected_points: 可选锚点要点列表（黄金集样本），传入后裁判在
-                instruction_follow 维度逐条核对覆盖情况。
+                relevance 维度逐条核对覆盖情况。
             **kwargs: 向后兼容（reference 等旧参数被忽略，reference 请走 evaluate_full）。
         """
         prompt = self._build_subjective_prompt(question, answer, expected_points)
@@ -482,23 +483,23 @@ class JudgeClient:
         expected_points: Optional[List[str]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        """综合评估：主观维度（6 维）+ Claim-Level 忠实度验证。
+        """综合评估：主观维度（4 维）+ Claim-Level 忠实度验证。
 
         Args:
             question: 用户问题。
             answer: Agent 回答内容。
             reference: 可选参考原文（用于忠实度验证）。
             expected_points: 可选锚点要点列表（黄金集样本），传入后裁判在
-                instruction_follow 维度逐条核对覆盖情况。
+                relevance 维度逐条核对覆盖情况。
 
         Returns:
-            完整评估结果，包含 6 个主观维度分数 + faithfulness 分数 + 合并平均分。
+            完整评估结果，包含 4 个主观维度分数 + faithfulness 分数 + 合并平均分。
         """
         # 主观维度评估
         t0 = time.perf_counter()
         result = self.evaluate(question, answer, expected_points=expected_points)
         t_subjective = round(time.perf_counter() - t0, 1)
-        print(f"[Judge] 主观 6 维评估完成：{t_subjective}s（answer={len(answer):,} 字）")
+        print(f"[Judge] 主观 4 维评估完成：{t_subjective}s（answer={len(answer):,} 字）")
 
         # Claim-Level 忠实度验证
         faithfulness_result = {}
@@ -524,10 +525,11 @@ class JudgeClient:
                 result["degraded"] = True
                 result["degraded_reason"] = faithfulness_result.get("degraded_reason", "忠实度未评估")
 
-        # 用 6 主观维度 + faithfulness 重算平均分（7 维）
-        from core.scoring import compute_average
-        all_dims = SUBJECTIVE_DIMENSIONS + (["faithfulness"] if reference else [])
-        result["average"] = compute_average(result, all_dims)
+        # 走 ScoringPolicy 统一计算平均分（5 维，缺失计 0，无 reference 时豁免 faithfulness）
+        from core.scoring_policy import DEFAULT_POLICY
+        result["average"] = round(
+            DEFAULT_POLICY.compute_score(result, has_reference=bool(reference)) * 5.0, 1
+        )
         # 汇总裁判自身的 token 开销：evaluate() 入口已重置累计器，
         # 此处累计器已包含主观评估 + 声明提取 + 声明验证的全部 LLM 调用
         result.pop("_judge_usage", None)  # 避免单独 evaluate 的中间值残留

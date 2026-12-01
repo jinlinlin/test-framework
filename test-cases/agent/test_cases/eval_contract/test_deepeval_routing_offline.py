@@ -25,13 +25,14 @@ from core.evaluators.evaluation_orchestrator import (
 JUDGE_MARK = 3.0
 DEEPEVAL_MARK = 5.0
 
+# 2026-11-30 P0 精简：主观 4 维（relevance/completeness/depth/format）
 JUDGE_SUBJECTIVE = {
-    "relevance": JUDGE_MARK, "completeness": JUDGE_MARK, "depth": JUDGE_MARK,
-    "instruction_follow": JUDGE_MARK, "format": JUDGE_MARK, "key_concepts": JUDGE_MARK,
+    "relevance": JUDGE_MARK, "completeness": JUDGE_MARK,
+    "depth": JUDGE_MARK, "format": JUDGE_MARK,
 }
+# DeepEval 只负责 relevance + faithfulness（completeness 因 ContextualRecall 恒满分已路由回 judge）
 DEEPEVAL_OUTPUT = {
     "relevance": DEEPEVAL_MARK, "faithfulness": DEEPEVAL_MARK,
-    "data_accuracy": DEEPEVAL_MARK, "completeness": DEEPEVAL_MARK,
     "tool_call_accuracy": DEEPEVAL_MARK,  # 词表外扩展指标，模拟 adapter 新增维度
     "_content_source": "DeepEval",
 }
@@ -165,9 +166,8 @@ class TestScoreSinkIntegration:
             judge_client=judge, deepeval_adapter=deepeval, use_deepeval=True
         ).evaluate("q", "a")
         score = score_sink(result)
-        # ALL_JUDGE_DIMENSIONS 7 维：5+5+5(deepeval) + 3+3+3+3(judge) = 27/7
-        # → compute_average 先舍 1 位小数得 3.9，再 ÷5 归一得 0.78
-        assert score == 0.78
+        # 5 维精简版：deepeval 2维(5+5) + judge 3维(3+3+3) = 19/5 = 3.8 → ÷5 归一得 0.76
+        assert score == 0.76
         props = dict(request.node.user_properties)
         dims = json.loads(props["dimensions"])
         assert "average" not in dims  # 元数据键不混入 dimensions

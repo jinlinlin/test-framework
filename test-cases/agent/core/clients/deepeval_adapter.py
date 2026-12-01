@@ -1,4 +1,4 @@
-"""DeepEval 适配层：将自建 Judge 7 维评分映射到 DeepEval 指标体系。
+"""DeepEval 适配层：将自建 Judge 5 维评分映射到 DeepEval 指标体系。
 
 设计目标：
 1. 复用现有 Judge 配置（DashScope qwen-plus），无需额外配置
@@ -6,16 +6,18 @@
 3. 支持渐进式替换：USE_DEEPEVAL=false 时完全回退到自建 Judge
 4. 新增自建 Judge 没有的指标（ToolCallAccuracy 等）
 
+2026-11-30 P0 精简：维度词表从 8 维收敛为 5 维，DeepEval 只负责 relevance
+和 faithfulness 两个维度；已删除 ContextualRecallMetric（无真实检索切片时恒满分）
+和 HallucinationMetric（与 FaithfulnessMetric 重叠），只保留 2 个指标减少配额消耗。
+
 指标映射关系：
 ┌─────────────────┬──────────────────────────────┬─────────────────────────┐
 │ 自建 Judge 维度  │ DeepEval 指标                 │ 说明                    │
 ├─────────────────┼──────────────────────────────┼─────────────────────────┤
 │ relevance       │ AnswerRelevancyMetric        │ 答案相关性               │
 │ faithfulness    │ FaithfulnessMetric           │ 忠实度（基于参考原文）    │
-│ data_accuracy   │ HallucinationMetric          │ 幻觉检测（反向映射）      │
-│ completeness    │ ContextualRecallMetric       │ 上下文召回率             │
+│ completeness    │ 保留自建 Judge                │ ContextualRecall 恒满分  │
 │ depth           │ 保留自建 Judge                │ DeepEval 无直接等价指标   │
-│ key_concepts    │ 保留自建 Judge                │ DeepEval 无直接等价指标   │
 │ format          │ 保留自建 Judge                │ DeepEval 无直接等价指标   │
 │ (新增)          │ ToolCallAccuracy             │ 工具调用准确率           │
 └─────────────────┴──────────────────────────────┴─────────────────────────┘
@@ -57,8 +59,6 @@ class DeepEvalAdapter:
     DEFAULT_THRESHOLDS = {
         "answer_relevancy": 0.7,      # 答案相关性阈值
         "faithfulness": 0.7,          # 忠实度阈值
-        "hallucination": 0.8,         # 幻觉检测阈值（新版：1=通过，0=失败，阈值是最低通过分数）
-        "contextual_recall": 0.7,     # 上下文召回率阈值
         "tool_call_accuracy": 0.8,    # 工具调用准确率阈值
     }
 
@@ -95,16 +95,12 @@ class DeepEvalAdapter:
             from deepeval.metrics import (
                 AnswerRelevancyMetric,
                 FaithfulnessMetric,
-                HallucinationMetric,
-                ContextualRecallMetric,
             )
             from deepeval.test_case import LLMTestCase
             from deepeval.models import OpenAIModel
 
             self._AnswerRelevancyMetric = AnswerRelevancyMetric
             self._FaithfulnessMetric = FaithfulnessMetric
-            self._HallucinationMetric = HallucinationMetric
-            self._ContextualRecallMetric = ContextualRecallMetric
             self._LLMTestCase = LLMTestCase
             
             # 创建自定义模型实例（使用 DashScope/阿里云）
@@ -141,13 +137,7 @@ class DeepEvalAdapter:
             与自建 Judge 兼容的评分结果字典，包含：
             - relevance: 相关性分数（0-1 映射到 1-5）
             - faithfulness: 忠实度分数（0-1 映射到 1-5）
-            - data_accuracy: 数据准确性分数（幻觉率反向映射）
-            - completeness: 完整性分数（上下文召回率映射）
-            - depth: 分析深度（保留自建 Judge 逻辑，暂用默认值）
-            - key_concepts: 关键概念覆盖（保留自建 Judge 逻辑，暂用默认值）
-            - format: 格式评分（保留自建 Judge 逻辑，暂用默认值）
-            - average: 平均分
-            - tool_call_accuracy: 工具调用准确率（新增指标）
+            - tool_call_accuracy: 工具调用准确率（新增指标，可选）
             - _judge_model: 使用的模型名称
             - _sample_count: 采样次数
             - _content_length: 内容长度
@@ -155,14 +145,16 @@ class DeepEvalAdapter:
             - _content_source: 内容来源
             - _reference_length: 参考原文长度
             - _all_runs: 所有轮次的完整结果
+            - _reasons: 各维度评分理由
+
+            注意：completeness/depth/format 由 orchestrator 路由回 Judge 实测，
+            本 adapter 不再输出这些维度的常数占位。
         """
-        # 构建测试用例
+        # 构建测试用例（仅需 relevance + faithfulness 所需字段）
         test_case = self._LLMTestCase(
             input=question,
             actual_output=answer,
-            expected_output=reference if reference else answer,  # ContextualRecallMetric 需要 expected_output
-            context=[reference] if reference else None,  # HallucinationMetric 需要 context
-            retrieval_context=[reference] if reference else None,
+            retrieval_context=[reference] if reference else None,  # FaithfulnessMetric 需要 retrieval_context
         )
 
         # 定义 DeepEval 指标
@@ -186,8 +178,8 @@ class DeepEvalAdapter:
             all_runs.append(run_scores)
             all_reasons.append(run_reasons)
 
-            # 收集每个维度的分数
-            for dim in ["relevance", "faithfulness", "data_accuracy", "completeness"]:
+            # 收集每个维度的分数（5 维精简版：DeepEval 只负责 relevance + faithfulness）
+            for dim in ["relevance", "faithfulness"]:
                 if dim in run_scores:
                     dimension_scores.setdefault(dim, []).append(run_scores[dim])
 
@@ -196,17 +188,9 @@ class DeepEvalAdapter:
         for dim, scores_list in dimension_scores.items():
             median_scores[dim] = statistics.median(scores_list)
 
-        # 保留自建 Judge 的维度（暂用默认值，后续可增强）
-        median_scores["depth"] = 3.5  # 默认中等深度
-        median_scores["key_concepts"] = 3.5  # 默认中等覆盖
-        median_scores["format"] = 4.0  # 默认格式良好
-        median_scores["instruction_follow"] = 4.0  # 默认指令遵循良好
-
-        # 计算平均分
-        from core.scoring import compute_average
-        avg_dimensions = ["relevance", "faithfulness", "completeness", "format",
-                         "data_accuracy", "depth", "key_concepts", "instruction_follow"]
-        median_scores["average"] = compute_average(median_scores, avg_dimensions)
+        # 2026-11-30 P0 精简：删除 depth/key_concepts/format/instruction_follow 常数占位，
+        # 这些维度由 orchestrator 路由回 Judge 实测；average 由 orchestrator 统一走
+        # ScoringPolicy 计算，adapter 不再自算。
 
         # 合并所有轮次的评分理由（取最后一轮的理由作为代表）
         final_reasons = all_reasons[-1] if all_reasons else {}
@@ -234,8 +218,12 @@ class DeepEvalAdapter:
     def _build_metrics(self, reference: str) -> List:
         """构建 DeepEval 指标列表。
 
+        仅保留 AnswerRelevancyMetric + FaithfulnessMetric：
+        - ContextualRecallMetric：无真实检索切片时恒满分，已路由回 Judge
+        - HallucinationMetric：与 FaithfulnessMetric 重叠，不再单独产出分数
+
         Args:
-            reference: 参考原文（用于 FaithfulnessMetric 和 ContextualRecallMetric）
+            reference: 参考原文（有值时启用 FaithfulnessMetric）
 
         Returns:
             DeepEval 指标列表
@@ -258,22 +246,6 @@ class DeepEvalAdapter:
                     model=self._model_instance,
                 )
             )
-
-            # 上下文召回率（完整性）
-            metrics.append(
-                self._ContextualRecallMetric(
-                    threshold=self.DEFAULT_THRESHOLDS["contextual_recall"],
-                    model=self._model_instance,
-                )
-            )
-
-        # 幻觉检测
-        metrics.append(
-            self._HallucinationMetric(
-                threshold=self.DEFAULT_THRESHOLDS["hallucination"],
-                model=self._model_instance,
-            )
-        )
 
         return metrics
 
@@ -308,20 +280,15 @@ class DeepEvalAdapter:
                             score = metric_data.score if hasattr(metric_data, 'score') else 0.0
                             reason = metric_data.reason if hasattr(metric_data, 'reason') else ""
 
-                            # 映射到自建 Judge 维度
+                            # 映射到自建 Judge 维度（5 维精简版：只映射 relevance + faithfulness）
                             if "Answer Relevancy" in metric_name:
                                 scores["relevance"] = self._scale_01_to_15(score)
                                 reasons["relevance"] = reason
                             elif "Faithfulness" in metric_name:
                                 scores["faithfulness"] = self._scale_01_to_15(score)
                                 reasons["faithfulness"] = reason
-                            elif "Hallucination" in metric_name:
-                                # 新版 HallucinationMetric: 1=通过，0=失败，无需反向映射
-                                scores["data_accuracy"] = self._scale_01_to_15(score)
-                                reasons["data_accuracy"] = reason
-                            elif "Contextual Recall" in metric_name:
-                                scores["completeness"] = self._scale_01_to_15(score)
-                                reasons["completeness"] = reason
+                            # 仅映射 relevance + faithfulness；
+                            # 其余指标已移除（ContextualRecall/Hallucination 不再实例化）
 
                 # 翻译理由为中文并扩充为详细分析
                 translated_reasons = self._translate_reasons(reasons)
@@ -363,10 +330,10 @@ class DeepEvalAdapter:
                 api_key=config.judge_api_key,
             )
 
-            # 构建翻译请求
+            # 构建翻译请求（5 维精简版：只翻译 relevance + faithfulness）
             dimension_names = {
                 k: v for k, v in DIMENSION_NAMES.items()
-                if k in ("relevance", "faithfulness", "completeness", "data_accuracy")
+                if k in ("relevance", "faithfulness")
             }
 
             translated = {}

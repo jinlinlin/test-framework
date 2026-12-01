@@ -262,9 +262,10 @@ class TestOptimizedScores:
     只修了 Langfuse 上报侧，落盘组装是另一条路）。"""
 
     def _judge_result(self):
+        # 2026-11-30 P0 精简：5 维（relevance/completeness/depth/format/faithfulness）
         return {
-            "relevance": 5, "completeness": 5, "depth": 5, "instruction_follow": 5,
-            "format": 5, "key_concepts": 5, "faithfulness": 3.0,
+            "relevance": 5, "completeness": 5, "depth": 5, "format": 5,
+            "faithfulness": 3.0,
             "supported_claims": 5, "total_claims": 10, "unlocated_claims": 1,
             "_claims_detail": [],
             "_all_runs": [{"details": [
@@ -288,9 +289,9 @@ class TestOptimizedScores:
     def test_平均分为算术均值且置顶(self):
         scores, _ = build_optimized_scores(self._judge_result())
         assert list(scores)[0] == "average"
-        assert scores["average"] == 4.7  # (5*6 + 3.0) / 7 = 4.714 → 4.7
+        assert scores["average"] == 4.6  # (5*4 + 3.0) / 5 = 4.6
 
-    def test_七维齐全无多余键(self):
+    def test_五维齐全无多余键(self):
         scores, _ = build_optimized_scores(self._judge_result())
         assert set(scores) - {"average"} == set(ALL_JUDGE_DIMENSIONS)
 

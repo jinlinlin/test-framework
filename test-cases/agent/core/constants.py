@@ -1,29 +1,34 @@
 """项目级共享常量：维度名称映射、断言阈值等，供多模块统一引用。
 
-将分散在 judge_client / deepeval_adapter / langfuse_integration / test_paper_common
-中的重复定义收敛到此处，避免多处维护不一致。
+2026-11-30 P0 裁决：维度词表从 8 维精简为 5 维（relevance / faithfulness /
+completeness / depth / format），消除原 relevance≈instruction_follow、
+completeness≈key_concepts、faithfulness⊃data_accuracy 的重复计分。
+
+本模块保留向后兼容别名（SUBJECTIVE_DIMENSIONS / ALL_JUDGE_DIMENSIONS），
+实际定义收敛到 core.scoring_policy 单一入口，避免多处维护漂移。
 """
 from typing import Dict, List
 
-# ── Judge 评分维度 ──
+from core.scoring_policy import (  # 单一真源：维度词表与豁免规则
+    DIMENSIONS,
+    SUBJECTIVE_DIMENSIONS,
+)
 
-# 主观评估 6 维（不依赖参考原文，仅基于回答本身评估）
-SUBJECTIVE_DIMENSIONS: List[str] = [
-    "relevance", "completeness", "depth",
-    "instruction_follow", "format", "key_concepts",
-]
+# ── Judge 评分维度（5 维精简版）──
 
-# 全维度列表（主观 6 维 + Claim-Level 忠实度）
-ALL_JUDGE_DIMENSIONS: List[str] = SUBJECTIVE_DIMENSIONS + ["faithfulness"]
+# 主观评估 4 维（不依赖参考原文，JudgeClient.evaluate() 单次调用可评）
+# 原 6 维中 key_concepts 合并入 completeness、instruction_follow 合并入 relevance
+# 保留别名供现有代码引用（judge_client / deepeval_adapter / langfuse_integration）
+__all__ = ["SUBJECTIVE_DIMENSIONS", "ALL_JUDGE_DIMENSIONS", "DIMENSION_NAMES"]
 
-# 维度中英文名映射（主观 6 维 + Claim-Level 忠实度 + DeepEval 扩展）
+# 全维度列表（主观 4 维 + Claim-Level 忠实度 1 维 = 5 维）
+ALL_JUDGE_DIMENSIONS: List[str] = list(DIMENSIONS)
+
+# 维度中英文名映射（5 维精简版）
 DIMENSION_NAMES: Dict[str, str] = {
     "relevance": "相关性",
-    "completeness": "完整性",
-    "format": "格式规范",
-    "depth": "分析深度",
-    "key_concepts": "关键概念",
-    "instruction_follow": "指令遵循",
     "faithfulness": "忠实度",
-    "data_accuracy": "数据准确性",  # DeepEval HallucinationMetric 反向映射
+    "completeness": "完整性",
+    "depth": "分析深度",
+    "format": "格式规范",
 }

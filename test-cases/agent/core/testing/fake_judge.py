@@ -16,11 +16,11 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
-# 主观六维默认分值（新格式：dict 含 score/name/reason），用例可经 set_scores 覆盖
+# 主观 4 维默认分值（新格式：dict 含 score/name/reason），用例可经 set_scores 覆盖
+# 2026-11-30 P0 精简：原 6 维中 key_concepts 合并入 completeness、instruction_follow 合并入 relevance
 DEFAULT_SCORES: Dict[str, Any] = {
     d: {"score": 4.5, "name": d, "reason": "mock 裁判固定评价"}
-    for d in ("relevance", "completeness", "depth",
-              "instruction_follow", "format", "key_concepts")
+    for d in ("relevance", "completeness", "depth", "format")
 }
 
 

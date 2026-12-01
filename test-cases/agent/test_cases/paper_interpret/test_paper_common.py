@@ -499,8 +499,8 @@ def _run_judge_async(
 def _run_e2e_judge(question: str, judge_content: str, pdf_path: str, expected_points: list) -> tuple:
     """L3 E2E 辅助：运行单次 Judge 质量评估，返回 (result_dict, error_msg)。
 
-    使用 evaluate_full()：主观 6 维 + Claim-Level 忠实度验证（共 7 维）。
-    expected_points 为该轮提问的黄金集锚点要点，由裁判在 instruction_follow
+    使用 evaluate_full()：主观 4 维 + Claim-Level 忠实度验证（共 5 维）。
+    expected_points 为该轮提问的黄金集锚点要点，由裁判在 relevance
     维度逐条核对覆盖情况。
     异常处理策略：
     - 捕获所有异常并返回 (None, error_msg)，不向调用方抛出

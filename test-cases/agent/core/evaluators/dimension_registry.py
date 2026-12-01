@@ -1,10 +1,16 @@
-"""维度→评估后端注册表：声明每个评分维度由哪个后端产出、失败时回退到谁。
+"""维度→后端路由注册表：配置驱动分发，消除硬编码漂移。
 
 背景（源仓缺陷的定点改造）：deepeval_adapter 内部把 depth/key_concepts/format/
 instruction_follow 四个 judge 专属维度写死为默认常数（3.5/4.0），DeepEval 路径
 一旦启用，这四个维度的"分数"实为常量占位——非等价指标，也非实测。本模块把
 维度归属从两处硬编码（adapter 常量、agent.yaml scoring.dimensions）收敛为单一
 声明表，由 evaluation_orchestrator 按表分发，缺维回退真实 Judge。
+
+2026-11-30 P0 精简：维度词表从 8 维收敛为 5 维（relevance / faithfulness /
+completeness / depth / format），消除重复计分。completeness 路由回 judge——
+ContextualRecallMetric 在当前 adapter 实现中 retrieval_context=[reference]
+（整篇 PDF 全文）导致恒满分无区分度（见 common_pitfalls 记忆），待真实检索
+切片接线后再评估是否切回 deepeval。
 
 配置链路（与框架 config/defaults/agent.yaml 的 scoring.dimensions 同构）：
     {维度英文名: "deepeval" | "judge"}，缺省维度按 fallback 规则回退 judge。
@@ -16,18 +22,21 @@ from typing import Dict, Optional
 # 后端合法取值（与 test_type.json schema 的 dimensions enum 对齐）
 VALID_BACKENDS = ("deepeval", "judge")
 
-# 默认注册表：与 config/defaults/agent.yaml scoring.dimensions 逐项一致
-# （DeepEval 四维有等价指标：AnswerRelevancy/Faithfulness/Hallucination/
-#   ContextualRecall；业务定制四维无等价指标必须保留自建 Judge）
+# 默认注册表：5 维精简版（与 core.scoring_policy.DIMENSIONS 同构）
+# - relevance / faithfulness：DeepEval 有等价指标（AnswerRelevancy / Faithfulness）
+# - completeness：暂回 judge——
+#   适用边界：当前用例均为文献解读链路（研究助手→文献解读，走 handlePaperSummaryChat），
+#   无向量检索切片召回，retrieval_context 被设为整篇 PDF 全文，
+#   ContextualRecallMetric 恒返回 1.0 无区分度。
+#   若将来测试知识库问答 / 文献管理智能助手（走 handleRagChat，
+#   有真实 KbShardRetrieveService 切片召回），可把该维度切回 deepeval。
+# - depth / format：业务定制维度，DeepEval 无等价指标，必须保留自建 Judge
 DEFAULT_REGISTRY: Dict[str, str] = {
     "relevance": "deepeval",
     "faithfulness": "deepeval",
-    "data_accuracy": "deepeval",
-    "completeness": "deepeval",
+    "completeness": "judge",
     "depth": "judge",
-    "key_concepts": "judge",
     "format": "judge",
-    "instruction_follow": "judge",
 }
 
 

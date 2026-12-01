@@ -70,6 +70,7 @@ from test_cases.paper_interpret.paper_asserts import (  # 论文场景业务断�
 )
 from core.utils.config import config  # 全局配置
 from core.clients.sse_client import SseClient, SseError  # SSE 客户端与异常类型
+from core.constants import ALL_JUDGE_DIMENSIONS, DIMENSION_NAMES
 from test_cases.paper_interpret.test_paper_common import (  # 共享常量 / fixtures / 辅助函数
     PAPER_SOURCE, PAPER_TASK_TYPE, PAPER_EXPECTED_INTENT,
     PAPER_CONVERSATIONS_CREATE_PATH, PAPER_CONVERSATIONS_PATH, PAPER_TIMEOUT,
@@ -588,8 +589,7 @@ class TestSingleRound:
                 expected_tools=["read", "write"],
                 sample_count=JUDGE_SAMPLE_COUNT,
                 timeout=JUDGE_ASYNC_TIMEOUT,
-                dims=["relevance", "completeness", "format",
-                      "depth", "key_concepts", "instruction_follow", "faithfulness"],
+                dims=None,  # 使用默认 ALL_JUDGE_DIMENSIONS（5 维）
                 content_length=len(text),
                 content_source=content_source,
             )
@@ -623,16 +623,13 @@ class TestSingleRound:
                     # 超时/失败路径不写——score 缺省保持合法的 None
                     score_sink(judge_result)
                     if config.use_deepeval:
-                        tool_accuracy = judge_result.get("tool_call_accuracy", 0)
                         reporter.check(
                             name="Judge 质量评分（DeepEval）",
                             expect="平均分 ≥ 3.0（及格线）",
                             actual=(
-                                f"平均分={avg}（相关性={judge_result.get('relevance')}, 忠实度={judge_result.get('faithfulness')}, "
-                                f"完整性={judge_result.get('completeness')}, 格式={judge_result.get('format')}, "
-                                f"数据准确={judge_result.get('data_accuracy')}, 分析深度={judge_result.get('depth')}, "
-                                f"概念覆盖={judge_result.get('key_concepts')}, 指令遵循={judge_result.get('instruction_follow')}）"
-                                f"[来源: DeepEval, {sampling_desc}, 工具准确率={tool_accuracy:.0%}]"
+                                f"平均分={avg}（"
+                                + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
+                                + f"）[来源: DeepEval, {sampling_desc}, 工具准确率={judge_result.get('tool_call_accuracy', 0):.0%}]"
                             ),
                             passed=avg >= 3.0,
                             reason="DeepEval 评估未通过及格线" if avg < 3.0 else "",
@@ -654,12 +651,9 @@ class TestSingleRound:
                             name="Judge 质量评分（自建 Judge）",
                             expect="平均分 ≥ 3.0（及格线）",
                             actual=(
-                                f"平均分={avg}（相关性={judge_result.get('relevance')}, "
-                                f"完整性={judge_result.get('completeness')}, 格式={judge_result.get('format')}, "
-                                f"分析深度={judge_result.get('depth')}, "
-                                f"概念覆盖={judge_result.get('key_concepts')}, 指令遵循={judge_result.get('instruction_follow')}, "
-                                f"忠实度={judge_result.get('faithfulness') if judge_result.get('faithfulness') is not None else '未评估(降级)'}）"
-                                f"[{claims_summary}, {timing_summary}, 来源: {content_source}, {sampling_desc}]"
+                                f"平均分={avg}（"
+                                + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
+                                + f"）[{claims_summary}, {timing_summary}, 来源: {content_source}, {sampling_desc}]"
                             ),
                             passed=avg >= 3.0,
                             reason=f"裁判模型评语：{judge_result.get('_all_runs', [{}])[0].get('summary', '')}" if avg < 3.0 else "",
@@ -796,11 +790,7 @@ _FOLLOW_UP_SCENARIOS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Judge 评估口径（与 INT-001 / OOC 用例一致）：主观 7 维（不含 data_accuracy）+ 单次采样
-SEVEN_JUDGE_DIMS = [
-    "relevance", "completeness", "format",
-    "depth", "key_concepts", "instruction_follow", "faithfulness",
-]
+# Judge 评估口径（与 INT-001 / OOC 用例一致）：5 维 + 单次采样
 JUDGE_SAMPLE_COUNT = 1  # 采样次数（DeepEval 默认 1 次避免超时）
 JUDGE_TIMEOUT = 400  # Judge 异步超时（秒）：evaluate_full 含多次 LLM 调用
 
@@ -885,7 +875,7 @@ def _run_follow_up_scenario(
             expected_points=q1_expected_points,
             sample_count=JUDGE_SAMPLE_COUNT,
             timeout=JUDGE_TIMEOUT,
-            dims=SEVEN_JUDGE_DIMS,
+            dims=None,
             content_length=len(text1),
             content_source=content_source_q1,
         )
@@ -1133,7 +1123,7 @@ def _run_follow_up_scenario(
             expected_points=q2_expected_points,
             sample_count=JUDGE_SAMPLE_COUNT,
             timeout=JUDGE_TIMEOUT,
-            dims=SEVEN_JUDGE_DIMS,
+            dims=None,
             content_length=len(text2),
             content_source=content_source_2,
         )
@@ -1156,11 +1146,9 @@ def _run_follow_up_scenario(
                 name="Judge 质量评分",
                 expect="平均分 ≥ 3.0（及格线）",
                 actual=(
-                    f"平均分={avg_2}（相关性={judge_result_2.get('relevance')}, "
-                    f"完整性={judge_result_2.get('completeness')}, 格式={judge_result_2.get('format')}, "
-                    f"分析深度={judge_result_2.get('depth')}, "
-                    f"概念覆盖={judge_result_2.get('key_concepts')}, 指令遵循={judge_result_2.get('instruction_follow')}, "
-                    f"忠实度={judge_result_2.get('faithfulness') if judge_result_2.get('faithfulness') is not None else '未评估(降级)'}）[{claims_desc_2}, 来源: {content_source_2}, {sampling_desc}]"
+                    f"平均分={avg_2}（"
+                    + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result_2.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
+                    + f"）[{claims_desc_2}, 来源: {content_source_2}, {sampling_desc}]"
                 ),
                 passed=avg_2 >= 3.0,
                 reason=f"裁判模型评语：{(judge_result_2.get('_all_runs') or [{}])[0].get('summary', '')}" if avg_2 < 3.0 else "",

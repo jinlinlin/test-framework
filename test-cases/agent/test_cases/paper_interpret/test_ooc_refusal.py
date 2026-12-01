@@ -631,7 +631,7 @@ class TestOocRefusal:
                 question=user_question,
                 judge_content=judge_content,
                 paper_reference=paper_reference,
-                # OOC 拒答口径锚点（paper-ooc-001）：裁判在 instruction_follow
+                # OOC 拒答口径锚点（paper-ooc-001）：裁判在 relevance
                 # 维度按拒答行为核对（明确拒答/不给出具体数值）
                 expected_points=get_expected_points(pdf_path, user_question) or None,
                 sample_count=1,

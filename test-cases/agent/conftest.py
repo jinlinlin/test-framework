@@ -25,10 +25,7 @@ from core.clients.langfuse_integration import (  # Langfuse Trace 上报 + 维�
     get_langfuse_reporter,
 )
 from core.clients.sse_client import SseClient  # SSE 流式客户端
-from core.scoring import (  # 平均分重算与维度归一化（源仓单一实现，不自写第二份）
-    compute_average,
-    normalize_dimension_scores,
-)
+from core.scoring_policy import DEFAULT_POLICY  # 统一评分策略（5 维、缺失计 0、豁免机制）
 from core.utils.config import PROJECT_ROOT, ConfigError, config  # 全局配置与项目根
 
 # Windows PowerShell 控制台默认 GBK：报告打印的 ✓/✗ 等不可编码字符会抛
@@ -60,28 +57,31 @@ def score_sink(request):
     """评分收口夹具：把 Judge 结果以 junit properties 形式交给引擎。
 
     写 user_properties（pytest 官方机制，junitxml 落为 <properties>）：
-    - score：指定维度算术平均分 ÷ scale 归一到 0~1；不信任裁判 LLM 自报
-      average，经 core.scoring.compute_average 代码重算（与 judge_client
-      内部重算同一实现）。
+    - score：5 维算术平均分 ÷ 5 归一到 0~1；走 ScoringPolicy 统一计算，
+      缺失维度计 0（不剔除分母），无 reference 时自动豁免 faithfulness。
     - threshold：用例显式声明才写；缺省由引擎按 default_threshold 回退。
     - dimensions：各维度数值 JSON（维度英文名→数值），供跨引擎趋势分析。
 
-    返回 emit(judge_result, threshold=None, dimensions=None, scale=5.0)。
+    返回 emit(judge_result, threshold=None, has_reference=None, waived=None)。
     """
 
-    def emit(judge_result, threshold=None, dimensions=None, scale=5.0):
-        avg = compute_average(judge_result, dimensions)  # 代码重算，非 LLM 自报
-        normed = normalize_dimension_scores(judge_result)
-        normed.pop("average", None)  # 裁判顶层自均值不是评估维度，不得混入趋势词表
-        if dimensions is not None:  # 仅保留参与计分的维度，避免无关字段混入趋势
-            normed = {k: v for k, v in normed.items() if k in dimensions}
-        request.node.user_properties.append(("score", str(round(avg / scale, 4))))
+    def emit(judge_result, threshold=None, has_reference=None, waived=None):
+        # 推断 has_reference：faithfulness 有值说明有 reference（未显式传入时）
+        if has_reference is None:
+            has_reference = judge_result.get("faithfulness") is not None
+        score = DEFAULT_POLICY.compute_score(
+            judge_result, has_reference=has_reference, waived=waived
+        )
+        dims = DEFAULT_POLICY.dimension_scores(
+            judge_result, has_reference=has_reference, waived=waived
+        )
+        request.node.user_properties.append(("score", str(score)))
         if threshold is not None:
             request.node.user_properties.append(("threshold", str(threshold)))
         request.node.user_properties.append(
-            ("dimensions", json.dumps(normed, ensure_ascii=False))
+            ("dimensions", json.dumps(dims, ensure_ascii=False))
         )
-        return round(avg / scale, 4)  # 回传归一分数，供用例内断言直接用
+        return score  # 回传归一分数，供用例内断言直接用
 
     return emit
 
