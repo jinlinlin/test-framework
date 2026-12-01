@@ -560,6 +560,88 @@ def _run_e2e_judge(question: str, judge_content: str, pdf_path: str, expected_po
         return None, error_msg
 
 
+def _report_eval_outcome(
+    reporter: AssertReporter,
+    request: Any,
+    judge_result: Optional[Dict[str, Any]],
+    error_msg: Optional[str],
+    timed_out: bool,
+    *,
+    timeout: float,
+    score_sink: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """统一上报评估结果可见性——放弃必告警、成功才收口分数（三处同构复制收敛）。
+
+    背景：INT-001 首轮 / 追问末轮 / OOC 三处各自内联"评估超时/失败/空结果"的
+    处理，曾出现首轮改成 reporter.warn + 写 eval_status junit 属性、其余路径仍
+    静默 reporter.info 的不一致——评估被放弃时用例照常 PASS，报告里却看不出
+    "其实没评"。本函数把这段三处 100% 相同的可见性逻辑收敛为单一实现，杜绝再次
+    走样；新增用例直接调用即自带告警与 junit 痕迹（对齐 _report_perf_and_summary
+    的既有收敛先例）。
+
+    职责边界（避免过度抽象）：只收口"必须一致"的部分——放弃告警、eval_status/
+    eval_reason junit 属性、成功时的 score_sink 与 eval_status=ok；成功路径的展示
+    断言（平均分文案、来源、声明验证/工具准确率）各用例口径不同，仍由调用方按
+    自身需要续做 reporter.check。
+
+    Args:
+        reporter: 断言报告器（warn 计入警告，不影响 PASS/FAIL）
+        request: pytest request 夹具，写 eval_status/eval_reason junit 属性用。
+            传 None 时跳过属性写入（如追问 q1 非代表轮，避免同名属性重复追加破坏
+            引擎侧单值解析）——此时仍执行 warn 告警。
+        judge_result: _run_judge_async 返回的评分结果（放弃时为 None）
+        error_msg: _run_judge_async 返回的错误消息（无错时为 None/空）
+        timed_out: _run_judge_async 返回的超时标志
+        timeout: 用例侧异步等待窗口（秒），仅用于告警文案
+        score_sink: 评分收口夹具；成功且非 None 时调用一次写 score/threshold/
+            dimensions junit 属性（每用例仅 sink 代表轮一次）
+
+    Returns:
+        (evaluated, judge_error_msg)：
+        - evaluated=True 表示评估产出分数，调用方继续做展示断言；
+        - judge_error_msg 为放弃原因文案（成功时为空串），供产物落盘 judge_error。
+    """
+    framework = "DeepEval" if config.use_deepeval else "自建 Judge"
+
+    def _mark_missing(reason: str) -> None:
+        if request is not None:
+            request.node.user_properties.append(("eval_status", "missing"))
+            request.node.user_properties.append(("eval_reason", reason[:100]))
+
+    if timed_out:
+        print(f"\n[Judge 异步] 超时 {timeout}s 未完成，用例继续通过（{framework} 结果已放弃）")
+        reporter.warn(
+            f"Judge 质量评分（{framework}）",
+            f"{framework} 异步评估超时（>{timeout}s），质量评估未完成",
+        )
+        _mark_missing("timeout")
+        return False, f"{framework} 评估超时（>{timeout}s）"
+
+    if error_msg:
+        reporter.warn(
+            f"Judge 质量评分（{framework}）",
+            f"{framework} 评估失败：{error_msg}，质量评估未完成",
+        )
+        _mark_missing(str(error_msg))
+        return False, f"{framework} 评估失败：{error_msg}"
+
+    if judge_result is None:
+        reporter.warn(
+            f"Judge 质量评分（{framework}）",
+            f"{framework} 评估失败，质量评估未完成（超时或 API 错误）",
+        )
+        _mark_missing("unknown")
+        return False, f"{framework} 评估失败（超时或 API 错误）"
+
+    # 成功：收口分数（每用例仅 sink 代表轮一次）+ 标记 eval_status=ok；
+    # 展示断言（平均分/来源/声明验证）由各用例按自身口径续做
+    if score_sink is not None:
+        score_sink(judge_result)
+    if request is not None:
+        request.node.user_properties.append(("eval_status", "ok"))
+    return True, ""
+
+
 def _report_perf_and_summary(
     reporter: AssertReporter,
     timing: Dict[str, Any],

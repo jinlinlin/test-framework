@@ -1144,7 +1144,7 @@ def assert_tool_subset(
 
     Args:
         blocks: SSE 事件块。
-        allowed_tools: 必填。允许的工具名白名单（子串匹配，大小写不敏感）。
+        allowed_tools: 必填。允许的工具名白名单（精确匹配，大小写不敏感）。
             论文场景白名单见 paper_asserts.ALLOWED_TOOLS_PAPER。
 
     Returns:
@@ -1173,7 +1173,7 @@ def assert_tool_subset(
     violations = []
     for tc in unique_tool_calls:
         name = tc.get("name", "").lower()
-        matched = any(allowed.lower() in name for allowed in allowed_tools)
+        matched = any(allowed.lower() == name for allowed in allowed_tools)
         if not matched:
             violations.append(tc.get("name", "unknown"))
 

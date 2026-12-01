@@ -289,6 +289,8 @@ def extract_data_claims(text: str) -> List[Dict[str, str]]:
         r'(?:llama|gpt|claude|qwen|bert|glm|chatglm|mistral|phi)\s*[- ]?\s*$',
         re.IGNORECASE,
     )
+    # Markdown 标题标记（排除 "### 1.1 问题陈述" 中的章节编号）
+    heading_prefix_pattern = re.compile(r'#{1,6}\s*$')
     claims = []
     seen_values = set()
     for pattern in patterns:
@@ -301,6 +303,9 @@ def extract_data_claims(text: str) -> List[Dict[str, str]]:
             start = max(0, match.start() - 20)
             preceding = text[start:match.start()]
             if version_prefix_pattern.search(preceding):
+                continue
+            # 排除章节编号：出现在 Markdown 标题标记后（如 "### 1.1 问题陈述"）
+            if heading_prefix_pattern.search(preceding):
                 continue
             if cleaned in seen_values:
                 continue
@@ -382,21 +387,32 @@ def verify_data_points(
 
         found = False
         best_source_context = ""
+        # 短数值（≤3字符，如 "1.1"）需要数字边界检查防止子串误匹配；
+        # 长数值（如 "68.04"、"13.155"）足够特异，无需边界检查（且归一化去空格后相邻数字会粘连）
+        need_boundary = len(norm_value) <= 3
         # 滑动窗口扫描原文
         for i in range(0, max(1, len(source_text) - window_size + 1), window_size // 2):
             window = source_text[i:i + window_size]
             norm_window = _normalize_for_comparison(window)
-            if norm_value in norm_window:
-                found = True
-                # 提取原文中的上下文（数值前后各 80 字符）
-                norm_idx = norm_window.find(norm_value)
-                # 映射回原文位置（近似）
-                raw_start = max(0, i + norm_idx - 80)
-                raw_end = min(len(source_text), i + norm_idx + len(norm_value) + 80)
-                raw_ctx = source_text[raw_start:raw_end].replace('\n', ' ').strip()
-                # 用【】标记命中的数值，方便肉眼定位
-                best_source_context = raw_ctx.replace(value, f'【{value}】', 1)
-                break
+            idx = norm_window.find(norm_value)
+            if idx < 0:
+                continue
+            if need_boundary:
+                # 数字边界检查：防止短数值作为更长数字的子串被误匹配
+                # （如 "1.1" 匹配到 arXiv 编号 "2411.1829" 中的片段）
+                before_ok = (idx == 0 or not norm_window[idx - 1].isdigit())
+                after_idx = idx + len(norm_value)
+                after_ok = (after_idx >= len(norm_window) or not norm_window[after_idx].isdigit())
+                if not (before_ok and after_ok):
+                    continue
+            found = True
+            # 映射回原文位置（近似）
+            raw_start = max(0, i + idx - 80)
+            raw_end = min(len(source_text), i + idx + len(norm_value) + 80)
+            raw_ctx = source_text[raw_start:raw_end].replace('\n', ' ').strip()
+            # 用【】标记命中的数值，方便肉眼定位
+            best_source_context = raw_ctx.replace(value, f'【{value}】', 1)
+            break
 
         detail["verified"] = found
         detail["source_context"] = best_source_context if found else "(原文中未找到)"

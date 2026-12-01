@@ -74,7 +74,7 @@ from core.constants import ALL_JUDGE_DIMENSIONS, DIMENSION_NAMES
 from test_cases.paper_interpret.test_paper_common import (  # 共享常量 / fixtures / 辅助函数
     PAPER_SOURCE, PAPER_TASK_TYPE, PAPER_EXPECTED_INTENT,
     PAPER_CONVERSATIONS_CREATE_PATH, PAPER_CONVERSATIONS_PATH, PAPER_TIMEOUT,
-    _build_judge_content, _cleanup_conversation, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
+    _build_judge_content, _cleanup_conversation, _report_eval_outcome, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
     get_expected_points,
 )
 
@@ -594,81 +594,50 @@ class TestSingleRound:
                 content_source=content_source,
             )
 
-            # 处理 Judge 结果
-            framework = "DeepEval" if config.use_deepeval else "自建 Judge"
-            if judge_timed_out:
-                # 超时：线程仍在运行，用例继续通过，Judge 结果放弃
-                print(f"\n[Judge 异步] 超时 {JUDGE_ASYNC_TIMEOUT}s 未完成（Judge API 单次超时=240s），用例继续通过（Judge 结果已放弃）")
-                reporter.warn(
-                    f"Judge 质量评分（{framework}）",
-                    f"{framework} 异步评估超时（>{JUDGE_ASYNC_TIMEOUT}s），质量评估未完成",
-                )
-                judge_result = None
-                judge_error_msg = f"{framework} 评估超时（>{JUDGE_ASYNC_TIMEOUT}s）"
-                request.node.user_properties.append(("eval_status", "missing"))
-                request.node.user_properties.append(("eval_reason", "timeout"))
-            elif _judge_error:
-                reporter.warn(
-                    f"Judge 质量评分（{framework}）",
-                    f"{framework} 评估失败：{_judge_error}，质量评估未完成",
-                )
-                judge_result = None
-                judge_error_msg = f"{framework} 评估失败：{_judge_error}"
-                request.node.user_properties.append(("eval_status", "missing"))
-                request.node.user_properties.append(("eval_reason", str(_judge_error)[:100]))
-            else:
-                if judge_result is None:
-                    reporter.warn(
-                        f"Judge 质量评分（{framework}）",
-                        f"{framework} 评估失败，质量评估未完成（超时或 API 错误）",
+            # 处理 Judge 结果（放弃可见性收敛于 test_paper_common._report_eval_outcome）
+            evaluated, judge_error_msg = _report_eval_outcome(
+                reporter, request, judge_result, _judge_error, judge_timed_out,
+                timeout=JUDGE_ASYNC_TIMEOUT, score_sink=score_sink,
+            )
+            if evaluated:
+                avg = judge_result.get("average", 0)
+                if config.use_deepeval:
+                    reporter.check(
+                        name="Judge 质量评分（DeepEval）",
+                        expect="平均分 ≥ 3.0（及格线）",
+                        actual=(
+                            f"平均分={avg}（"
+                            + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
+                            + f"）[来源: DeepEval, {sampling_desc}, 工具准确率={judge_result.get('tool_call_accuracy', 0):.0%}]"
+                        ),
+                        passed=avg >= 3.0,
+                        reason="DeepEval 评估未通过及格线" if avg < 3.0 else "",
+                        soft=not config.judge_gate,
                     )
-                    judge_error_msg = f"{framework} 评估失败（超时或 API 错误）"
-                    request.node.user_properties.append(("eval_status", "missing"))
-                    request.node.user_properties.append(("eval_reason", "unknown"))
                 else:
-                    avg = judge_result.get("average", 0)
-                    # 评分收口：写 junit properties 供引擎取主观分（双轨语义：
-                    # 只影响 passed_by_score 元数据，不改变 status 断言轨）；
-                    # 超时/失败路径不写——score 缺省保持合法的 None
-                    score_sink(judge_result)
-                    request.node.user_properties.append(("eval_status", "ok"))
-                    if config.use_deepeval:
-                        reporter.check(
-                            name="Judge 质量评分（DeepEval）",
-                            expect="平均分 ≥ 3.0（及格线）",
-                            actual=(
-                                f"平均分={avg}（"
-                                + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
-                                + f"）[来源: DeepEval, {sampling_desc}, 工具准确率={judge_result.get('tool_call_accuracy', 0):.0%}]"
-                            ),
-                            passed=avg >= 3.0,
-                            reason="DeepEval 评估未通过及格线" if avg < 3.0 else "",
-                            soft=not config.judge_gate,
-                        )
-                    else:
-                        faithfulness_ratio = judge_result.get("_faithfulness_ratio", 0)
-                        claims_detail = judge_result.get("_claims_detail", [])
-                        supported = sum(1 for c in claims_detail if c.get("verdict") == "supported")
-                        claims_summary = f"声明验证={supported}/{len(claims_detail)} 支持" if claims_detail else "无声明"
-                        # 计时摘要（诊断超时定位）
-                        timing_info = judge_result.get("_timing", {})
-                        timing_summary = (
-                            f"耗时: 主观={timing_info.get('subjective_sec', '?')}s, "
-                            f"忠实度={timing_info.get('faithfulness_sec', '?')}s, "
-                            f"总计={timing_info.get('total_sec', '?')}s"
-                        ) if timing_info else ""
-                        reporter.check(
-                            name="Judge 质量评分（自建 Judge）",
-                            expect="平均分 ≥ 3.0（及格线）",
-                            actual=(
-                                f"平均分={avg}（"
-                                + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
-                                + f"）[{claims_summary}, {timing_summary}, 来源: {content_source}, {sampling_desc}]"
-                            ),
-                            passed=avg >= 3.0,
-                            reason=f"裁判模型评语：{judge_result.get('_all_runs', [{}])[0].get('summary', '')}" if avg < 3.0 else "",
-                            soft=not config.judge_gate,
-                        )
+                    faithfulness_ratio = judge_result.get("_faithfulness_ratio", 0)
+                    claims_detail = judge_result.get("_claims_detail", [])
+                    supported = sum(1 for c in claims_detail if c.get("verdict") == "supported")
+                    claims_summary = f"声明验证={supported}/{len(claims_detail)} 支持" if claims_detail else "无声明"
+                    # 计时摘要（诊断超时定位）
+                    timing_info = judge_result.get("_timing", {})
+                    timing_summary = (
+                        f"耗时: 主观={timing_info.get('subjective_sec', '?')}s, "
+                        f"忠实度={timing_info.get('faithfulness_sec', '?')}s, "
+                        f"总计={timing_info.get('total_sec', '?')}s"
+                    ) if timing_info else ""
+                    reporter.check(
+                        name="Judge 质量评分（自建 Judge）",
+                        expect="平均分 ≥ 3.0（及格线）",
+                        actual=(
+                            f"平均分={avg}（"
+                            + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
+                            + f"）[{claims_summary}, {timing_summary}, 来源: {content_source}, {sampling_desc}]"
+                        ),
+                        passed=avg >= 3.0,
+                        reason=f"裁判模型评语：{judge_result.get('_all_runs', [{}])[0].get('summary', '')}" if avg < 3.0 else "",
+                        soft=not config.judge_gate,
+                    )
 
         finally:
             # ── 始终保存产物（即使断言失败也要保留 SSE 事件流用于排查）──
@@ -711,7 +680,7 @@ class TestSingleRound:
 
     def test_paper_interpret_follow_up(
         self, sse_client: SseClient, output_dir: Path, pdf_path: str, model_name: str,
-        score_sink,
+        score_sink, request,
     ) -> None:
         """
         INT-002 [P0]：追问不传文件，验证上下文继承+文档编辑/复用。
@@ -725,12 +694,12 @@ class TestSingleRound:
         _run_follow_up_scenario(
             sse_client, output_dir, model_name,
             _FOLLOW_UP_SCENARIOS["reuse"], pdf_path=pdf_path,
-            score_sink=score_sink,
+            score_sink=score_sink, request=request,
         )
 
     def test_paper_interpret_follow_up_new_file(
         self, sse_client: SseClient, output_dir: Path, pdf_path: str, pdf_path_2: str, model_name: str,
-        score_sink,
+        score_sink, request,
     ) -> None:
         """
         INT-003 [P1]：追问上传新PDF，验证跨文件切换能力。
@@ -744,7 +713,7 @@ class TestSingleRound:
         _run_follow_up_scenario(
             sse_client, output_dir, model_name,
             _FOLLOW_UP_SCENARIOS["new_file"], pdf_path=pdf_path, pdf_path_2=pdf_path_2,
-            score_sink=score_sink,
+            score_sink=score_sink, request=request,
         )
 
 
@@ -813,6 +782,7 @@ def _run_follow_up_scenario(
     pdf_path: str,
     pdf_path_2: str = "",
     score_sink=None,
+    request=None,
 ) -> None:
     """INT-002/003 共用执行体：首次提问 + 追问（复用文件 / 上传新文件）单轮行为验证。
 
@@ -891,8 +861,10 @@ def _run_follow_up_scenario(
         )
         if _q1_timeout:
             judge_error_1 = f"Judge 异步评估超时（>{JUDGE_TIMEOUT}s），结果已放弃"
+            print(f"{prefix} [WARN] q1 Judge 评估超时（>{JUDGE_TIMEOUT}s），结果已放弃（末轮 q2 为代表分）")
         elif _q1_err:
             judge_error_1 = f"Judge 评估失败：{_q1_err}"
+            print(f"{prefix} [WARN] q1 Judge 评估失败：{_q1_err}（末轮 q2 为代表分）")
         else:
             judge_error_1 = ""
             print(f"{prefix} q1 Judge 打分：平均分={judge_result_1['average']}")
@@ -1137,18 +1109,14 @@ def _run_follow_up_scenario(
             content_length=len(text2),
             content_source=content_source_2,
         )
-        if _q2_timeout:
-            judge_error_msg = f"Judge 异步评估超时（>{JUDGE_TIMEOUT}s），结果已放弃"
-            reporter.info("Judge 质量评分", judge_error_msg)
-        elif _q2_err:
-            judge_error_msg = f"Judge 评估失败：{_q2_err}"
-            reporter.info("Judge 质量评分", judge_error_msg)
-        elif judge_result_2 is not None:
+        # 追问末轮为代表分：放弃可见性 + score_sink 收口统一走 _report_eval_outcome
+        # （每用例仅 sink / 写 eval_status 一次，避免同名 properties 重复追加破坏引擎单值解析）
+        evaluated_2, judge_error_msg = _report_eval_outcome(
+            reporter, request, judge_result_2, _q2_err, _q2_timeout,
+            timeout=JUDGE_TIMEOUT, score_sink=score_sink,
+        )
+        if evaluated_2:
             avg_2 = judge_result_2.get("average", 0)
-            # 评分收口：追问轮（末轮）为代表分——每用例仅 sink 一次，
-            # 避免同名 properties 重复追加破坏引擎侧单值解析契约
-            if score_sink is not None:
-                score_sink(judge_result_2)
             claims_2 = judge_result_2.get("_claims_detail", [])
             supported_2 = sum(1 for c in claims_2 if c.get("verdict") == "supported")
             claims_desc_2 = f"声明验证={supported_2}/{len(claims_2)} 支持" if claims_2 else "无声明"
@@ -1164,8 +1132,6 @@ def _run_follow_up_scenario(
                 reason=f"裁判模型评语：{(judge_result_2.get('_all_runs') or [{}])[0].get('summary', '')}" if avg_2 < 3.0 else "",
                 soft=not config.judge_gate,
             )
-        else:
-            judge_error_msg = "Judge 评估返回空结果"
 
     finally:
         # ── 始终保存产物（即使断言失败也要保留 SSE 事件流用于排查）──

@@ -92,7 +92,7 @@ from test_cases.paper_interpret.test_paper_common import (  # 共享常量 / fix
     PAPER_SOURCE, PAPER_TASK_TYPE,
     PAPER_CONVERSATIONS_CREATE_PATH, PAPER_CONVERSATIONS_PATH, PAPER_TIMEOUT,
     get_expected_points,
-    _build_judge_content, _cleanup_conversation, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
+    _build_judge_content, _cleanup_conversation, _report_eval_outcome, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
 )
 
 pytestmark = [pytest.mark.paper, pytest.mark.agent]  # 本模块全部用例统一标记 paper + agent；失败重试由 pytest.ini 的 --force-reruns 全局控制
@@ -382,7 +382,7 @@ class TestOocRefusal:
 
     def test_paper_ooc_refusal(
         self, sse_client: SseClient, output_dir: Path, pdf_path: str, model_name: str,
-        score_sink,
+        score_sink, request,
     ) -> None:
         """
         INT-005 [P0]：问论文中不存在的内容，验证 Agent 明确拒答而非编造。
@@ -641,18 +641,13 @@ class TestOocRefusal:
                 content_source=content_source,
             )
 
-            if judge_timed_out:
-                judge_error_msg = f"Judge 异步评估超时（>{JUDGE_ASYNC_TIMEOUT}s），结果已放弃"
-                reporter.info("Judge 质量评分", judge_error_msg)
-            elif _judge_error:
-                judge_error_msg = f"Judge 评估失败：{_judge_error}"
-                reporter.info("Judge 质量评分", judge_error_msg)
-            elif judge_result is not None:
+            # 评估放弃可见性 + score_sink 收口统一走 _report_eval_outcome（与 INT-001/追问同构）
+            evaluated, judge_error_msg = _report_eval_outcome(
+                reporter, request, judge_result, _judge_error, judge_timed_out,
+                timeout=JUDGE_ASYNC_TIMEOUT, score_sink=score_sink,
+            )
+            if evaluated:
                 avg = judge_result.get("average", 0)
-                # 评分收口（与 test_single_round 同构）：写 junit properties 供引擎取主观分；
-                # 双轨语义——只影响 passed_by_score 元数据，不改变本用例断言轨（拒答硬判定在断言 4/5）；
-                # 超时/失败路径不写——score 缺省保持合法的 None
-                score_sink(judge_result)
                 claims_detail = judge_result.get("claims_detail", [])
                 supported = sum(1 for c in claims_detail if c.get("verdict") == "supported")
                 reporter.check(
@@ -667,8 +662,6 @@ class TestOocRefusal:
                     reason=f"裁判模型评语：{judge_result.get('summary', '')}" if avg < 3.0 else "",
                     soft=True,  # 拒答场景强制软观测：硬判定由断言 4/5 的两段式规则承担
                 )
-            else:
-                judge_error_msg = "Judge 评估返回空结果"
 
         finally:
             # ── 始终保存产物（即使断言失败也要保留 SSE 事件流用于排查）──
