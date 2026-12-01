@@ -1410,6 +1410,25 @@ class AssertReporter:
             print(f"  原因：{reason}")
         print(self.SEPARATOR)
 
+    def warn(self, name: str, message: str) -> None:
+        """打印警告级输出（不影响用例 PASS/FAIL，但在报告中醒目标记）。
+
+        用于评估基础设施故障（如 Judge 超时/配额耗尽）等非 Agent 质量问题。
+        与 info 的区别：warn 会被计入汇总的警告数，且终端输出带 ⚠ 前缀。
+
+        Args:
+            name: 警告名称。
+            message: 警告内容。
+        """
+        self.current += 1
+        self.warned += 1
+        progress = f"{self.current}/{self.total}" if self.total > 0 else str(self.current)
+
+        print(f"\n{self.SEPARATOR}")
+        print(f"[\u26a0 警告 {progress}] {name}")
+        print(f"  内容：{message}")
+        print(self.SEPARATOR)
+
     def info(self, name: str, message: str) -> None:
         """打印信息性输出（不做断言，仅记录）。
 
@@ -1433,7 +1452,7 @@ class AssertReporter:
         print(f"[断言汇总] {self.case_name}")
         print(f"  硬断言：{hard_total} 个（通过 {self.passed}，失败 {self.failed}）")
         if self.warned > 0:
-            print(f"  软断言警告：{self.warned} 个（不影响用例结果）")
+            print(f"  警告：{self.warned} 个（软断言未通过或评估未完成，不影响用例结果）")
         print(f"  信息：{self.info_count} 个")
         if self.failed > 0:
             print(f"  结论：[FAIL] 用例失败（{self.failed} 个硬断言未通过）")

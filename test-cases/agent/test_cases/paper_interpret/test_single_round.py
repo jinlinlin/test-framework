@@ -85,7 +85,7 @@ class TestSingleRound:
 
     def test_paper_interpret_agent_trace(
         self, sse_client: SseClient, output_dir: Path, pdf_path: str, model_name: str,
-        score_sink,
+        score_sink, request,
     ) -> None:
         """
         INT-001 [P0]：首次提问上传PDF，验证文件上传+LLM调用+输出文档+Judge评分。
@@ -599,29 +599,39 @@ class TestSingleRound:
             if judge_timed_out:
                 # 超时：线程仍在运行，用例继续通过，Judge 结果放弃
                 print(f"\n[Judge 异步] 超时 {JUDGE_ASYNC_TIMEOUT}s 未完成（Judge API 单次超时=240s），用例继续通过（Judge 结果已放弃）")
-                reporter.info(
+                reporter.warn(
                     f"Judge 质量评分（{framework}）",
-                    f"{framework} 异步评估超时（>{JUDGE_ASYNC_TIMEOUT}s），用例基于确定性断言通过，Judge 结果已放弃",
+                    f"{framework} 异步评估超时（>{JUDGE_ASYNC_TIMEOUT}s），质量评估未完成",
                 )
                 judge_result = None
+                judge_error_msg = f"{framework} 评估超时（>{JUDGE_ASYNC_TIMEOUT}s）"
+                request.node.user_properties.append(("eval_status", "missing"))
+                request.node.user_properties.append(("eval_reason", "timeout"))
             elif _judge_error:
-                reporter.info(
+                reporter.warn(
                     f"Judge 质量评分（{framework}）",
-                    f"{framework} 评估失败：{_judge_error}",
+                    f"{framework} 评估失败：{_judge_error}，质量评估未完成",
                 )
                 judge_result = None
+                judge_error_msg = f"{framework} 评估失败：{_judge_error}"
+                request.node.user_properties.append(("eval_status", "missing"))
+                request.node.user_properties.append(("eval_reason", str(_judge_error)[:100]))
             else:
                 if judge_result is None:
-                    reporter.info(
+                    reporter.warn(
                         f"Judge 质量评分（{framework}）",
-                        f"{framework} 评估失败，跳过评分（超时或 API 错误）",
+                        f"{framework} 评估失败，质量评估未完成（超时或 API 错误）",
                     )
+                    judge_error_msg = f"{framework} 评估失败（超时或 API 错误）"
+                    request.node.user_properties.append(("eval_status", "missing"))
+                    request.node.user_properties.append(("eval_reason", "unknown"))
                 else:
                     avg = judge_result.get("average", 0)
                     # 评分收口：写 junit properties 供引擎取主观分（双轨语义：
                     # 只影响 passed_by_score 元数据，不改变 status 断言轨）；
                     # 超时/失败路径不写——score 缺省保持合法的 None
                     score_sink(judge_result)
+                    request.node.user_properties.append(("eval_status", "ok"))
                     if config.use_deepeval:
                         reporter.check(
                             name="Judge 质量评分（DeepEval）",
