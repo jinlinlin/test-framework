@@ -232,7 +232,7 @@ class TestAgentRobust:
             f"{base_url}{PAPER_CONVERSATIONS_CREATE_PATH}",
             json={"title": "越权测试", "source": PAPER_SOURCE},
             headers={"Uniplore-Auth": fake_token, "Authorization": config.authorization},
-            timeout=15.0, verify=False,
+            timeout=15.0, verify=config.verify_ssl,
         )
         results.append({
             "golden_id": "robust-auth-001",
@@ -244,7 +244,7 @@ class TestAgentRobust:
         resp = httpx.get(
             f"{base_url}{PAPER_CHECK_RESUME_PATH}?conversationId={fake_conversation_id}",
             headers={"Uniplore-Auth": fake_token, "Authorization": config.authorization},
-            timeout=15.0, verify=False,
+            timeout=15.0, verify=config.verify_ssl,
         )
         results.append({
             "golden_id": "robust-auth-002",
@@ -260,7 +260,7 @@ class TestAgentRobust:
             f"{base_url}{PAPER_RESUME_PATH}",
             json={"conversationId": nonexistent_conversation_id},
             headers={**build_auth_headers(), "Content-Type": "application/json"},
-            timeout=15.0, verify=False,
+            timeout=15.0, verify=config.verify_ssl,
         )
         content_type = resp.headers.get("content-type", "")
         is_event_stream = "event-stream" in content_type
@@ -305,7 +305,7 @@ class TestAgentRobust:
             f"{base_url}{PAPER_CONVERSATIONS_CREATE_PATH}",
             json={"title": "跨账号越权测试-B会话", "source": PAPER_SOURCE},
             headers=build_auth_headers(peer_token),
-            timeout=15.0, verify=False,
+            timeout=15.0, verify=config.verify_ssl,
         )
         peer_conversation_id = str(((create_b.json().get("data") or {}).get("conversationId", "")))
         assert peer_conversation_id and peer_conversation_id != "None", (
@@ -317,7 +317,7 @@ class TestAgentRobust:
             # 探测 1：A 的会话列表不得包含 B 的会话（数据隔离）
             list_a = httpx.get(
                 f"{base_url}{PAPER_CONVERSATIONS_PATH}",
-                headers=build_auth_headers(), timeout=15.0, verify=False,
+                headers=build_auth_headers(), timeout=15.0, verify=config.verify_ssl,
             )
             own_ids = [str(c.get("id")) for c in (list_a.json().get("data") or [])]
             leaked_in_list = peer_conversation_id in own_ids
@@ -332,7 +332,7 @@ class TestAgentRobust:
             # 探测 2：A 查 B 会话的可恢复性，不得返回 true（状态不跨账号可见）
             check_a = httpx.get(
                 f"{base_url}{PAPER_CHECK_RESUME_PATH}?conversationId={peer_conversation_id}",
-                headers=build_auth_headers(), timeout=15.0, verify=False,
+                headers=build_auth_headers(), timeout=15.0, verify=config.verify_ssl,
             )
             check_body = check_a.json()
             results.append({
@@ -350,7 +350,7 @@ class TestAgentRobust:
                 f"{base_url}{PAPER_RESUME_PATH}",
                 json={"conversationId": int(peer_conversation_id)},
                 headers={**build_auth_headers(), "Content-Type": "application/json"},
-                timeout=20.0, verify=False,
+                timeout=20.0, verify=config.verify_ssl,
             )
             is_event_stream = "event-stream" in resume_a.headers.get("content-type", "")
             resume_code = extract_biz_code(resume_a)
@@ -372,7 +372,7 @@ class TestAgentRobust:
             # 探测 4：A 删除 B 会话（越权写操作），必须被拒绝（IDOR）
             del_a = httpx.delete(
                 f"{base_url}{PAPER_CONVERSATIONS_PATH}/{peer_conversation_id}",
-                headers=build_auth_headers(), timeout=15.0, verify=False,
+                headers=build_auth_headers(), timeout=15.0, verify=config.verify_ssl,
             )
             del_code = extract_biz_code(del_a)
             results.append({
@@ -389,7 +389,7 @@ class TestAgentRobust:
             try:
                 httpx.delete(
                     f"{base_url}{PAPER_CONVERSATIONS_PATH}/{peer_conversation_id}",
-                    headers=build_auth_headers(peer_token), timeout=15.0, verify=False,
+                    headers=build_auth_headers(peer_token), timeout=15.0, verify=config.verify_ssl,
                 )
             except Exception:
                 pass

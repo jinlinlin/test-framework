@@ -70,6 +70,7 @@ from test_cases.paper_interpret.paper_asserts import (  # 论文场景业务断�
     FOLLOW_UP_SEMANTIC_SECTIONS,
     FORBIDDEN_TOOLS_PAPER,  # 轨迹评分器：论文场景禁止工具
     INTERPRET_SEMANTIC_SECTIONS,
+    JUDGE_MIN_AVG,  # Judge 评分展示及格线（5 分制，替代散落的硬编码 3.0）
     MUST_PASS_TOOLS_PAPER,  # 轨迹评分器：论文场景必经工具
     READ_COVERAGE_MIN_RATIO_PAPER,  # 读取覆盖率：整体覆盖率软阈值
     READ_TAIL_MIN_RATIO_PAPER,  # 读取覆盖率：尾部覆盖软阈值
@@ -725,14 +726,14 @@ class TestSingleRound:
                 if config.use_deepeval:
                     reporter.check(
                         name="Judge 质量评分（DeepEval）",
-                        expect="平均分 ≥ 3.0（及格线）",
+                        expect=f"平均分 ≥ {JUDGE_MIN_AVG}（及格线）",
                         actual=(
                             f"平均分={avg}（"
                             + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
                             + f"）[来源: DeepEval, {sampling_desc}, 工具准确率={judge_result.get('tool_call_accuracy', 0):.0%}]"
                         ),
-                        passed=avg >= 3.0,
-                        reason="DeepEval 评估未通过及格线" if avg < 3.0 else "",
+                        passed=avg >= JUDGE_MIN_AVG,
+                        reason="DeepEval 评估未通过及格线" if avg < JUDGE_MIN_AVG else "",
                         soft=not config.judge_gate,
                     )
                 else:
@@ -749,14 +750,14 @@ class TestSingleRound:
                     ) if timing_info else ""
                     reporter.check(
                         name="Judge 质量评分（自建 Judge）",
-                        expect="平均分 ≥ 3.0（及格线）",
+                        expect=f"平均分 ≥ {JUDGE_MIN_AVG}（及格线）",
                         actual=(
                             f"平均分={avg}（"
                             + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
                             + f"）[{claims_summary}, {timing_summary}, 来源: {content_source}, {sampling_desc}]"
                         ),
-                        passed=avg >= 3.0,
-                        reason=f"裁判模型评语：{judge_result.get('_all_runs', [{}])[0].get('summary', '')}" if avg < 3.0 else "",
+                        passed=avg >= JUDGE_MIN_AVG,
+                        reason=f"裁判模型评语：{judge_result.get('_all_runs', [{}])[0].get('summary', '')}" if avg < JUDGE_MIN_AVG else "",
                         soft=not config.judge_gate,
                     )
 
@@ -1243,14 +1244,14 @@ def _run_follow_up_scenario(
             claims_desc_2 = f"声明验证={supported_2}/{len(claims_2)} 支持" if claims_2 else "无声明"
             reporter.check(
                 name="Judge 质量评分",
-                expect="平均分 ≥ 3.0（及格线）",
+                expect=f"平均分 ≥ {JUDGE_MIN_AVG}（及格线）",
                 actual=(
                     f"平均分={avg_2}（"
                     + ", ".join(f"{DIMENSION_NAMES[d]}={judge_result_2.get(d)}" for d in ALL_JUDGE_DIMENSIONS)
                     + f"）[{claims_desc_2}, 来源: {content_source_2}, {sampling_desc}]"
                 ),
-                passed=avg_2 >= 3.0,
-                reason=f"裁判模型评语：{(judge_result_2.get('_all_runs') or [{}])[0].get('summary', '')}" if avg_2 < 3.0 else "",
+                passed=avg_2 >= JUDGE_MIN_AVG,
+                reason=f"裁判模型评语：{(judge_result_2.get('_all_runs') or [{}])[0].get('summary', '')}" if avg_2 < JUDGE_MIN_AVG else "",
                 soft=not config.judge_gate,
             )
 

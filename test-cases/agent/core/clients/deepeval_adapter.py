@@ -326,8 +326,8 @@ class DeepEvalAdapter:
             from openai import OpenAI
 
             client = OpenAI(
-                base_url=config.judge_base_url,
-                api_key=config.judge_api_key,
+                base_url=self.base_url,
+                api_key=self.api_key,
             )
 
             # 构建翻译请求（5 维精简版：只翻译 relevance + faithfulness）
@@ -351,15 +351,21 @@ class DeepEvalAdapter:
 
 请直接输出中文译文，不要添加额外说明。"""
 
-                response = client.chat.completions.create(
-                    model=config.judge_model,
-                    messages=[
+                # 翻译走评估模型（self.model，受 DEEPEVAL_MODEL 控制）而非硬编码 judge_model，
+                # 使翻译支路与打分模型同源、共享配额口径；温度沿用 JUDGE_TEMPERATURE，
+                # 该值为 None（推理型模型不支持 temperature）时不传该参数，避免网关 400。
+                create_kwargs: Dict[str, Any] = {
+                    "model": self.model,
+                    "messages": [
                         {"role": "system", "content": "你是专业译者，只负责将 AI 评估理由从英文忠实翻译为中文，不添加任何原文没有的信息。"},
                         {"role": "user", "content": prompt},
                     ],
-                    temperature=0.3,
-                    max_tokens=500,
-                )
+                    "max_tokens": 500,
+                }
+                translate_temp = config.judge_temperature
+                if translate_temp is not None:
+                    create_kwargs["temperature"] = translate_temp
+                response = client.chat.completions.create(**create_kwargs)
 
                 translated[dim] = response.choices[0].message.content.strip()
 

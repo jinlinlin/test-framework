@@ -23,16 +23,13 @@ agent_behavior:
   # 评分制判定（TestResult.score 归一化为 0~1）
   scoring:
     default_threshold: 0.75      # 用例级默认通过阈值（归一化后）
-    use_deepeval: true           # DeepEval 优先，异常回退自建 Judge
-    dimensions:                  # 维度 -> 后端路由（deepeval / judge）
+    use_deepeval: false          # 默认自建 Judge 为基线，DeepEval 为可选混合模式（对齐用例栈 USE_DEEPEVAL 默认）
+    dimensions:                  # 维度 -> 后端路由（deepeval / judge），与用例栈 dimension_registry.DEFAULT_REGISTRY 同构（5 维）
       relevance: deepeval
       faithfulness: deepeval
-      data_accuracy: deepeval
-      completeness: deepeval
+      completeness: judge
       depth: judge
-      key_concepts: judge
       format: judge
-      instruction_follow: judge
 
   # 产物（Layer 1 原生 + Layer 2 契约）
   artifacts:

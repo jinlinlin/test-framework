@@ -112,7 +112,7 @@ def _verify_token(token_value: str) -> bool:
             f"{config.base_url}/uniplore-server-aischeduler/dashboard/user/models",
             headers={"Uniplore-Auth": token_value, "Authorization": config.authorization},
             timeout=10.0,
-            verify=False,
+            verify=config.verify_ssl,
         )
         return resp.status_code == 200
     except Exception:

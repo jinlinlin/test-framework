@@ -85,6 +85,7 @@ from core.assertions.assert_tools import (  # 通用断言工具（core 层，�
 )
 from test_cases.paper_interpret.paper_asserts import (  # 论文场景业务断言与常量（已从 core 下沉）
     FORBIDDEN_TOOLS_PAPER,  # 轨迹评分器：论文场景禁止工具
+    JUDGE_MIN_AVG,  # Judge 评分展示及格线（5 分制，替代硬编码 3.0）
 )
 from core.utils.config import config  # 全局配置
 from core.clients.sse_client import SseClient, SseError  # SSE 客户端与异常类型
@@ -652,14 +653,14 @@ class TestOocRefusal:
                 supported = sum(1 for c in claims_detail if c.get("verdict") == "supported")
                 reporter.check(
                     name="Judge 质量评分（OOC 拒答，软观测）",
-                    expect="平均分 ≥ 3.0（拒答场景：完整性/深度低分属预期，重点看相关性与忠实度）",
+                    expect=f"平均分 ≥ {JUDGE_MIN_AVG}（拒答场景：完整性/深度低分属预期，重点看相关性与忠实度）",
                     actual=(
                         f"平均分={avg}（相关性={judge_result.get('relevance')}, "
                         f"忠实度={judge_result.get('faithfulness') if judge_result.get('faithfulness') is not None else '未评估(降级)'}）"
                         f"[声明验证={supported}/{len(claims_detail)} 支持, 来源: {content_source}]"
                     ),
-                    passed=avg >= 3.0,
-                    reason=f"裁判模型评语：{judge_result.get('summary', '')}" if avg < 3.0 else "",
+                    passed=avg >= JUDGE_MIN_AVG,
+                    reason=f"裁判模型评语：{judge_result.get('summary', '')}" if avg < JUDGE_MIN_AVG else "",
                     soft=True,  # 拒答场景强制软观测：硬判定由断言 4/5 的两段式规则承担
                 )
 

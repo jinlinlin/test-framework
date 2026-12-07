@@ -437,6 +437,10 @@ def _run_judge_async(
                 _judge_out["result"] = {
                     **rs,
                     "_all_runs": [rs],
+                    # 键形态对齐采样路径：两条执行形态统一暴露 claims_detail/summary
+                    # （顶层，来自 **rs）与 _claims_detail/_all_runs[0].summary，消费方
+                    # 任一路径读法都命中，消除同一逻辑对象两种键形状导致的静默读空隐患。
+                    "_claims_detail": rs.get("claims_detail", []),
                     "_judge_model": judge_client.model,
                     "_content_length": content_length,
                     "_sampled_length": len(judge_content),
@@ -464,6 +468,10 @@ def _run_judge_async(
             last_run = all_runs[-1] if all_runs else {}
             _judge_out["result"] = {
                 **median_scores,
+                # 键形态对齐 spread_style 路径：统一暴露顶层 claims_detail/summary
+                # （取自最后一次 evaluate_full），使消费方无论走哪条执行形态都能用同一读法命中。
+                "claims_detail": last_run.get("claims_detail", []),
+                "summary": last_run.get("summary", ""),
                 "_judge_model": judge_client.model,
                 "_sample_count": sample_count,
                 "_content_length": content_length,

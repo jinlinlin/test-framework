@@ -24,16 +24,18 @@ AGENT_BEHAVIOR_DEFAULTS: Dict[str, Any] = {
     },
     "scoring": {
         "default_threshold": 0.75,
-        "use_deepeval": True,
+        # 默认关闭 DeepEval：与用例栈 config.use_deepeval / .env.example USE_DEEPEVAL
+        # 的默认口径一致（自建 Judge 为基线，DeepEval 为可选混合模式）。
+        "use_deepeval": False,
+        # 5 维词表与用例栈 core/evaluators/dimension_registry.DEFAULT_REGISTRY 同构，
+        # 后者是路由的唯一事实源；运行时维度分数由 junit properties 透传，本表仅作
+        # 默认声明与文档锚点（引擎不据此解析评分）。
         "dimensions": {
             "relevance": "deepeval",
             "faithfulness": "deepeval",
-            "data_accuracy": "deepeval",
-            "completeness": "deepeval",
+            "completeness": "judge",
             "depth": "judge",
-            "key_concepts": "judge",
             "format": "judge",
-            "instruction_follow": "judge",
         },
     },
     "artifacts": {

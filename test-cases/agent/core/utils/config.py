@@ -20,7 +20,11 @@ ENVIRONMENTS_FILE = PROJECT_ROOT / "config" / "environments.yaml"  # 环境配�
 
 load_dotenv(ENV_FILE)  # 加载 .env 到环境变量；已存在的系统环境变量优先（不覆盖）
 
-DEFAULT_AUTHORIZATION = "Basic Mzp1bmlwbG9yZS1zZXJ2ZXItcmVzZWFyY2g="  # 客户端 Basic 认证默认值：Base64(clientID:clientSecret)，与仓库根 README 的 config.yml 示例（uniplore-server-research 客户端）一致
+# 客户端 Basic 认证默认值：Base64(clientID:clientSecret) 解码为 "1:uniplore-server-research"。
+# 安全定级：这是网关的公共/共享客户端标识（clientID 恒为 "1"、secret 即服务名，可逆且与
+# 仓库根 README 的 config.yml 示例一致），非用户私密凭据，故内置为默认值以保证零配置可跑；
+# 私有化部署可用环境变量 AUTHORIZATION 覆盖（见 Config.authorization 属性）。
+DEFAULT_AUTHORIZATION = "Basic Mzp1bmlwbG9yZS1zZXJ2ZXItcmVzZWFyY2g="
 
 
 def _load_environments() -> dict:
@@ -142,6 +146,16 @@ class Config:
         """测试后是否清理线上数据（默认 false 保留）。"""
         value = self.get("CLEANUP_AFTER_TEST")
         return value is not None and value.lower() == "true"
+
+    @property
+    def verify_ssl(self) -> bool:
+        """是否校验服务端 TLS 证书（默认 true）：直接供 httpx 的 verify 参数。
+
+        生产 https 域名证书有效，默认开启校验；仅当显式配置 VERIFY_SSL=false/0/no/off
+        时关闭（供内网自签证书环境使用），避免全局裸奔 verify=False 带来的中间人风险。
+        """
+        value = self.get("VERIFY_SSL")
+        return not (value is not None and value.lower() in ("false", "0", "no", "off"))
 
     @property
     def model_name(self) -> Optional[str]:
