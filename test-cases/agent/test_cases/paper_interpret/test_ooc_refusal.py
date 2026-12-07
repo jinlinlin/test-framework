@@ -454,6 +454,12 @@ class TestOocRefusal:
         tool_calls_from_events: List[Dict[str, Any]] = []
         ooc_verdicts: List[Dict[str, Any]] = []  # 断言 5 的全量句级判定明细（含豁免依据）
         thread_id = ""
+        # 哨兵：使 finally 用 `is not None` 判定产物可保存性，替代脆弱的 `'x' in dir()` 作用域探测
+        text = None
+        chunks = None
+        timing = {}
+        reporter = None
+        document_text = ""
 
         try:
             # 首次提问：上传 PDF + OOC 问题（新会话无 fcInstanceId/pythonThreadId，后端判定为首次）
@@ -622,7 +628,7 @@ class TestOocRefusal:
             # 拒答场景维度解读口径：完整性/分析深度低分属预期（拒答本来内容就少），
             # 重点看相关性（是否回应了问题）与忠实度（拒答声明是否与原文一致）；
             # JUDGE_GATE=true 时低分会失败，故拒答用例建议保持软观测。
-            JUDGE_ASYNC_TIMEOUT = 400  # Judge 异步超时（秒）：evaluate_full 含多次 LLM 调用
+            JUDGE_ASYNC_TIMEOUT = config.judge_async_timeout  # Judge 异步整体等待预算（秒）：口径见 config.judge_async_timeout
             judge_content, content_source = _build_judge_content(text, document_text)
             paper_reference = extract_pdf_text(pdf_path)
 
@@ -666,7 +672,7 @@ class TestOocRefusal:
 
         finally:
             # ── 始终保存产物（即使断言失败也要保留 SSE 事件流用于排查）──
-            if 'chunks' in dir() and 'text' in dir():
+            if chunks is not None and text is not None:
                 try:
                     trace = summarize_agent_trace(chunks)
                     metadata_events = [b for b in chunks if b.get("event") == "metadata"]
@@ -691,7 +697,7 @@ class TestOocRefusal:
                         judge_error=judge_error_msg,
                     )
                     # 额外落盘两段式判定详情（供人工复核断言 4/5 的判定依据）
-                    _doc_for_check = document_text if 'document_text' in dir() else ""
+                    _doc_for_check = document_text
                     refusal_artifact = {
                         "ooc_domain": OOC_TOPIC["domain"],
                         "question": OOC_TOPIC["question"],
@@ -724,7 +730,7 @@ class TestOocRefusal:
                         encoding="utf-8",
                     )
                     # 打印性能统计（共享辅助函数：finally 收尾四件套）
-                    if 'reporter' in dir():
+                    if reporter is not None:
                         _report_perf_and_summary(reporter, timing, conversation_id, thread_id)
                 except Exception:
                     pass  # 产物保存失败不应影响清理流程

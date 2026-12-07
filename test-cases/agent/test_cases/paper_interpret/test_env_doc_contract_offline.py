@@ -77,6 +77,9 @@ PROBE_PATTERN = re.compile(rf"monkeypatch\.(?:setenv|delenv)\(\s*[\"']({KEY_NAME
 # 由多模型对比脚本运行时注入，故走白名单而非模板
 READ_ALLOWLIST = {
     "TEST_MODEL_OUTPUT_DIR": "多模型对比时由调用方运行时注入（conftest.py 覆盖产物目录），非用户配置项",
+    # 薄壳引擎（test_framework/engines/agent_behavior）在 subprocess 环境注入的被测目标地址：
+    # config.base_url 以它为最高优先级，但它是框架运行时透传而非用户填写项，故走白名单而非模板
+    "AGENT_TARGET_URL": "薄壳引擎 subprocess 注入以透传被测目标地址（config.base_url 优先级 1），非用户在 .env 配置的项",
     # 框架认证层（test_framework/core/auth）读的两个运行时键说明：
     # PYTEST_XDIST_WORKER 由 pytest-xdist 注入，非用户配置；不进模板
     "PYTEST_XDIST_WORKER": "pytest-xdist 并行时由运行器注入（state_store worker 缓存分文件），非用户配置项",

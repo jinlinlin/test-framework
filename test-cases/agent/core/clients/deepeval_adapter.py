@@ -26,7 +26,7 @@
 import os
 os.environ["DEEPEVAL_DISABLE_TIMEOUTS"] = "false"  # 不禁用超时，避免无限卡住
 os.environ["DEEPEVAL_PER_TASK_TIMEOUT_SECONDS"] = "600"  # 10 分钟超时（DashScope 慢速 API）
-os.environ["DEEPEVAL_RETRY_MAX_ATTEMPTS"] = "1"  # 不重试，避免叠加等待
+os.environ["DEEPEVAL_RETRY_MAX_ATTEMPTS"] = "1"  # DeepEval 内层不自重试；瞬时失败改由 _run_evaluation 外层重试（max_retries=2，间隔 5s），两层职责不同、不叠加等待
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")  # 修复 Windows GBK 编码问题
 
 import json  # 序列化评估结果
@@ -122,7 +122,7 @@ class DeepEvalAdapter:
         tool_calls: Optional[List[Dict[str, Any]]] = None,
         expected_tools: Optional[List[str]] = None,
         n_runs: int = 1,  # 默认 1 次（避免 DashScope API 超时），需要稳定性时可增至 3
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
         """执行 DeepEval 质量评估，返回与自建 Judge 兼容的结果格式。
 
         Args:
@@ -149,6 +149,8 @@ class DeepEvalAdapter:
 
             注意：completeness/depth/format 由 orchestrator 路由回 Judge 实测，
             本 adapter 不再输出这些维度的常数占位。
+            任一轮评估失败（_run_evaluation 返回 None）时本方法直接返回 None，
+            由 orchestrator 回退自建 Judge，故返回类型标注为 Optional。
         """
         # 构建测试用例（仅需 relevance + faithfulness 所需字段）
         test_case = self._LLMTestCase(
@@ -255,7 +257,7 @@ class DeepEvalAdapter:
         Args:
             test_case: LLMTestCase 测试用例
             metrics: DeepEval 指标列表
-            max_retries: 最大重试次数（默认 2 次）
+            max_retries: 外层重试次数（默认 2 次，间隔 5s）；与 DEEPEVAL_RETRY_MAX_ATTEMPTS 内层重试是不同层次，内层已置 1（不自重试），故此处是瞬时失败的唯一兜底
 
         Returns:
             包含 scores（各维度分数）和 reasons（各维度评分理由）的字典，
@@ -416,18 +418,6 @@ class DeepEvalAdapter:
             1-5 范围的分数（保留 1 位小数）
         """
         return round(1.0 + score_01 * 4.0, 1)
-
-    @staticmethod
-    def _scale_15_to_01(score_15: float) -> float:
-        """将 1-5 范围的分数映射到 0-1 范围（反向操作）。
-
-        Args:
-            score_15: 1-5 范围的分数
-
-        Returns:
-            0-1 范围的分数
-        """
-        return max(0.0, min(1.0, (score_15 - 1.0) / 4.0))
 
 
 # 全局单例（惰性初始化，避免未配置时导入报错）

@@ -92,17 +92,25 @@ class Config:
     @property
     def base_url(self) -> str:
         """应用网关基础地址（前端 apiURL），根据 TEST_ENV 自动切换环境。
-        
+
         优先级：
-        1. BASE_URL 环境变量（手动覆盖）
-        2. environments.yaml 中当前环境的 base_url
+        1. AGENT_TARGET_URL 环境变量（薄壳引擎 engines/agent_behavior 在 subprocess 环境注入，
+           将框架选定的被测目标地址透传给用例；未配置时注入空串，get() 归一为 None 后自动回退）
+        2. BASE_URL 环境变量（手动覆盖）
+        3. environments.yaml 中当前环境的 base_url
         """
-        # 优先级 1：手动配置的 BASE_URL（向后兼容）
+        # 优先级 1：薄壳引擎注入的被测目标地址（接通引擎侧 AGENT_TARGET_URL 透传契约，
+        # 使框架层切换目标对 agent 用例真正生效，而非空设一个无人消费的悬空环境变量）
+        engine_target = self.get("AGENT_TARGET_URL")
+        if engine_target:
+            return engine_target.rstrip("/")
+
+        # 优先级 2：手动配置的 BASE_URL（向后兼容）
         manual_url = self.get("BASE_URL")
         if manual_url:
             return manual_url.rstrip("/")
         
-        # 优先级 2：从 environments.yaml 读取当前环境的 base_url
+        # 优先级 3：从 environments.yaml 读取当前环境的 base_url
         envs = self._env_config.get("environments", {})
         env_config = envs.get(self._current_env, {})
         base_url = env_config.get("base_url")
@@ -213,6 +221,26 @@ class Config:
         """Judge 质量门禁开关（默认 false）：true 时 Judge 平均分低于及格线将导致用例失败（硬门禁）。"""
         value = self.get("JUDGE_GATE")
         return value is not None and value.lower() == "true"
+
+    @property
+    def judge_async_timeout(self) -> float:
+        """Judge 异步评估的整体等待预算（秒，默认 400）：三层超时口径的中间层。
+
+        从内到外三层超时（避免“内层预算比外层还长”的错配）：
+        1. 单次裁判模型调用：judge_client.JUDGE_TIMEOUT（默认 240s）；
+        2. 整体异步评估：本配置（默认 400s）——evaluate_full 含主观打分+声明提取+声明验证
+           多次 LLM 调用，须 > 单次调用超时，故 400 > 240；
+        3. DeepEval 单指标任务：DEEPEVAL_PER_TASK_TIMEOUT_SECONDS（默认 600s）。
+        已知取舍：启用 DeepEval（USE_DEEPEVAL=true）时其单任务 600s 长于本异步 400s 外层，
+        外层会先放弃；要让 DeepEval 跑满须同步上调本值（属真实调优决策，默认不改数值）。
+        """
+        value = self.get("JUDGE_ASYNC_TIMEOUT")
+        if value is None:
+            return 400.0  # 未配置→沿用历史默认值（与原硬编码 400 一致，零行为变化）
+        try:
+            return float(value)
+        except ValueError:
+            raise ConfigError(f"JUDGE_ASYNC_TIMEOUT 配置非法：{value}（应为秒数，如 400）")
 
     @property
     def current_env(self) -> str:

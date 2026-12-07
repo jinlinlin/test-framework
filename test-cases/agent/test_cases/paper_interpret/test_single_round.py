@@ -142,6 +142,13 @@ class TestSingleRound:
             "file_path": str(pdf_file),
         }
 
+        # 变量初始化：预置哨兵，使 finally 用 `is not None` 判定产物是否可保存，
+        # 替代脆弱的 `'x' in dir()` 局部作用域探测（追问场景已收敛为显式初始化）
+        text = None
+        chunks = None
+        timing = {}
+        reporter = None
+
         try:
             # 首次提问：传入 conversationId（新会话无 fcInstanceId/pythonThreadId，后端仍判定为首次）
             text, chunks, timing = sse_client.paper_chat_stream(
@@ -688,7 +695,7 @@ class TestSingleRound:
             judge_result = None
             JUDGE_SAMPLE_COUNT = 1  # 采样次数（DeepEval 默认 1 次避免超时，自建 Judge 可增至 3）
             sampling_desc = f"{JUDGE_SAMPLE_COUNT} 次采样取中位数" if JUDGE_SAMPLE_COUNT > 1 else "单次采样"
-            JUDGE_ASYNC_TIMEOUT = 400  # Judge 异步超时（秒）：evaluate_full 包含 3 次 LLM 调用（主观+声明提取+声明验证），需 > 3×JUDGE_TIMEOUT(240s)/2
+            JUDGE_ASYNC_TIMEOUT = config.judge_async_timeout  # Judge 异步整体等待预算（秒）：口径见 config.judge_async_timeout（需 > 单次调用 240s）
 
             # 准备被评内容（在主线程完成，避免线程间共享 httpx 客户端）
             document_text = extract_generated_document(chunks)
@@ -763,7 +770,7 @@ class TestSingleRound:
 
         finally:
             # ── 始终保存产物（即使断言失败也要保留 SSE 事件流用于排查）──
-            if 'chunks' in dir() and 'text' in dir():
+            if chunks is not None and text is not None:
                 try:
                     trace = summarize_agent_trace(chunks)
                     metadata_events = [b for b in chunks if b.get("event") == "metadata"]
@@ -788,7 +795,7 @@ class TestSingleRound:
                         judge_error=judge_error_msg,
                     )
                     # 打印性能统计（共享辅助函数：finally 收尾四件套）
-                    if 'reporter' in dir():
+                    if reporter is not None:
                         _report_perf_and_summary(reporter, timing, conversation_id, thread_id)
                 except Exception:
                     pass  # 产物保存失败不应影响清理流程
@@ -893,7 +900,7 @@ _FOLLOW_UP_SCENARIOS: Dict[str, Dict[str, Any]] = {
 
 # Judge 评估口径（与 INT-001 / OOC 用例一致）：5 维 + 单次采样
 JUDGE_SAMPLE_COUNT = 1  # 采样次数（DeepEval 默认 1 次避免超时）
-JUDGE_TIMEOUT = 400  # Judge 异步超时（秒）：evaluate_full 含多次 LLM 调用
+JUDGE_ASYNC_TIMEOUT = config.judge_async_timeout  # Judge 异步整体等待预算（秒）：口径见 config.judge_async_timeout；曾用名 JUDGE_TIMEOUT 与 judge_client.JUDGE_TIMEOUT（单次调用 240s）语义冲突，已改名
 
 
 def _run_follow_up_scenario(
@@ -941,6 +948,7 @@ def _run_follow_up_scenario(
     judge_result_2 = None
     judge_error_msg = "Judge 评估未执行（前置断言失败或代码未到达）"
     thread_id_2 = ""
+    reporter = None  # 哨兵：追问前若首次提问即失败，finally 据此跳过性能汇总
 
     try:
         # ── ① 首次提问：上传 PDF + 解读请求 ──
@@ -976,14 +984,14 @@ def _run_follow_up_scenario(
             paper_reference=paper_reference_q1,
             expected_points=q1_expected_points,
             sample_count=JUDGE_SAMPLE_COUNT,
-            timeout=JUDGE_TIMEOUT,
+            timeout=JUDGE_ASYNC_TIMEOUT,
             dims=None,
             content_length=len(text1),
             content_source=content_source_q1,
         )
         if _q1_timeout:
-            judge_error_1 = f"Judge 异步评估超时（>{JUDGE_TIMEOUT}s），结果已放弃"
-            print(f"{prefix} [WARN] q1 Judge 评估超时（>{JUDGE_TIMEOUT}s），结果已放弃（末轮 q2 为代表分）")
+            judge_error_1 = f"Judge 异步评估超时（>{JUDGE_ASYNC_TIMEOUT}s），结果已放弃"
+            print(f"{prefix} [WARN] q1 Judge 评估超时（>{JUDGE_ASYNC_TIMEOUT}s），结果已放弃（末轮 q2 为代表分）")
         elif _q1_err:
             judge_error_1 = f"Judge 评估失败：{_q1_err}"
             print(f"{prefix} [WARN] q1 Judge 评估失败：{_q1_err}（末轮 q2 为代表分）")
@@ -1226,7 +1234,7 @@ def _run_follow_up_scenario(
             paper_reference=paper_reference_2,
             expected_points=q2_expected_points,
             sample_count=JUDGE_SAMPLE_COUNT,
-            timeout=JUDGE_TIMEOUT,
+            timeout=JUDGE_ASYNC_TIMEOUT,
             dims=None,
             content_length=len(text2),
             content_source=content_source_2,
@@ -1235,7 +1243,7 @@ def _run_follow_up_scenario(
         # （每用例仅 sink / 写 eval_status 一次，避免同名 properties 重复追加破坏引擎单值解析）
         evaluated_2, judge_error_msg = _report_eval_outcome(
             reporter, request, judge_result_2, _q2_err, _q2_timeout,
-            timeout=JUDGE_TIMEOUT, score_sink=score_sink,
+            timeout=JUDGE_ASYNC_TIMEOUT, score_sink=score_sink,
         )
         if evaluated_2:
             avg_2 = judge_result_2.get("average", 0)
@@ -1334,7 +1342,7 @@ def _run_follow_up_scenario(
                         "combined_content_length": len(_q2_final_doc),
                     }
                     _edits_file.write_text(json.dumps(_edits_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                if 'reporter' in dir():
+                if reporter is not None:
                     _report_perf_and_summary(reporter, timing2, conversation_id, thread_id_2)
             except Exception:
                 pass

@@ -92,6 +92,48 @@ class SseClient:
         return build_auth_headers()
 
     # ------------------------------------------------------------------
+    # 统一重试封装：401 重登重发 + 可选 500 指数退避
+    # ------------------------------------------------------------------
+    def _execute_with_retry(
+        self,
+        do_request: Any,
+        *,
+        retry_on_500: bool = False,
+        max_retries: int = 2,
+    ) -> Any:
+        """执行请求闭包，统一收敛此前散落在各接口里的 401/500 重试逻辑。
+
+        - 401 且配置了重登回调：调用 on_401() 后原地重发一次；重发仍失败则异常直接穿透，
+          不再叠加退避（与各接口原实现一致，重登只尝试一次）。
+        - 500 且 retry_on_500=True：指数退避（2s、4s…）最多重试 max_retries 次；仅流式接口开启，
+          非流式管理接口遇 500 直接抛出（请求本身错误，重试只会掩盖问题并拖慢用例）。
+
+        Args:
+            do_request: 无参闭包，执行真实请求并返回结果，失败时抛出 SseError。
+            retry_on_500: 是否对 HTTP 500 做指数退避重试。
+            max_retries: 500 重试的最大次数（首次不计入）。
+
+        Returns:
+            do_request 的返回值。
+        """
+        last_exc: Optional[SseError] = None
+        for attempt in range(max_retries + 1):  # 首次 + 重试
+            try:
+                return do_request()
+            except SseError as exc:
+                last_exc = exc
+                if exc.status_code == 401 and self.on_401:
+                    self.on_401()  # 重新登录，更新 config.token
+                    return do_request()  # 重登后原地重发一次；再失败则异常穿透出方法
+                if retry_on_500 and exc.status_code == 500 and attempt < max_retries:
+                    wait_sec = 2 ** (attempt + 1)  # 2s, 4s
+                    print(f"[SSE 重试] 第 {attempt + 1} 次遇到 HTTP 500，{wait_sec}s 后重试...")
+                    time.sleep(wait_sec)
+                    continue  # 进入下一次重试
+                raise  # 非可重试错误或重试耗尽：抛出
+        raise last_exc  # 兜底（循环内必 return 或 raise，正常不可达）
+
+    # ------------------------------------------------------------------
     # 模型列表：获取当前用户可用的 LLM 模型
     # ------------------------------------------------------------------
     def get_user_available_models(self) -> List[str]:
@@ -102,7 +144,8 @@ class SseClient:
         支持 401 自动重新登录重试。
         """
         path = "/uniplore-server-aischeduler/dashboard/user/models"  # 用户可用模型 API 路径
-        try:
+
+        def do_request() -> List[str]:
             with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:  # 独立客户端
                 resp = client.get(self.base_url + path, headers=self._headers())  # 携带鉴权头
             if resp.status_code != 200:  # 请求失败
@@ -110,27 +153,10 @@ class SseClient:
                     f"获取可用模型列表失败：HTTP {resp.status_code}，响应体：{resp.text[:500]}",
                     status_code=resp.status_code,
                 )
-            result = resp.json()  # 解析 JSON（Result 包装）
-            data = result.get("data")  # 取 data 字段
-            if isinstance(data, list):  # data 为字符串列表
-                return [str(m) for m in data]  # 返回模型名称列表
-            return []  # 无数据时返回空列表
-        except SseError as exc:
-            if exc.status_code == 401 and self.on_401:
-                self.on_401()
-                with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
-                    resp = client.get(self.base_url + path, headers=self._headers())
-                if resp.status_code != 200:
-                    raise SseError(
-                        f"获取可用模型列表失败（重试后）：HTTP {resp.status_code}，响应体：{resp.text[:500]}",
-                        status_code=resp.status_code,
-                    )
-                result = resp.json()
-                data = result.get("data")
-                if isinstance(data, list):
-                    return [str(m) for m in data]
-                return []
-            raise
+            data = resp.json().get("data")  # 解析 JSON（Result 包装）并取 data 字段
+            return [str(m) for m in data] if isinstance(data, list) else []  # data 为字符串列表时返回裸模型名
+
+        return self._execute_with_retry(do_request)  # 401 自动重登重发
 
     # ------------------------------------------------------------------
     # 接口 1：知识库 AI 问答（application/json + SSE）
@@ -184,7 +210,7 @@ class SseClient:
         pdf = Path(pdf_path)  # 归一化路径
         if not pdf.is_file():  # 文件不存在时给出中文报错
             raise SseError(f"PDF 文件不存在：{pdf}（请检查 config/.env 的 PDF_PATH 或调用传参）")
-        try:
+        def do_request() -> Dict[str, Any]:
             with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0)) as client:  # 独立客户端（上传可能较慢）
                 with open(pdf, "rb") as f:  # 二进制只读打开
                     resp = client.post(
@@ -197,25 +223,9 @@ class SseClient:
             result = resp.json()  # 解析 JSON（Result 包装）
             if result.get("code") != 200:  # 业务层失败
                 raise SseError(f"OSS 上传业务失败：{result.get('msg', '未知错误')}")
-            data = result.get("data") or {}  # PaperUploadOssVO
-        except SseError as exc:
-            if exc.status_code == 401 and self.on_401:
-                self.on_401()  # 重新登录
-                with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
-                    with open(pdf, "rb") as f:
-                        resp = client.post(
-                            self.base_url + OSS_UPLOAD_PATH,
-                            files={"pdfFile": (pdf.name, f, "application/pdf")},
-                            headers=self._headers(),
-                        )
-                if resp.status_code != 200:
-                    raise SseError(f"OSS 上传失败（重试后）：HTTP {resp.status_code}，响应体：{resp.text[:500]}", status_code=resp.status_code)
-                result = resp.json()
-                if result.get("code") != 200:
-                    raise SseError(f"OSS 上传业务失败（重试后）：{result.get('msg', '未知错误')}")
-                data = result.get("data") or {}
-            else:
-                raise
+            return result.get("data") or {}  # PaperUploadOssVO
+
+        data = self._execute_with_retry(do_request)  # 401 自动重登重发
         return {
             "ossUrl": data.get("url", ""),  # OSS 文件 URL（签名 URL）
             "fileName": data.get("fileName", pdf.name),  # 存储文件名
@@ -291,32 +301,16 @@ class SseClient:
         """以 application/json 发起 POST，并流式消费 SSE 响应。支持 401 自动重新登录重试、500 自动重试。"""
         read_timeout = timeout or self.timeout  # 读流超时：单次调用可覆盖默认值
         httpx_timeout = httpx.Timeout(read_timeout, connect=10.0)  # 连接超时固定 10 秒；读超时作用于流式分块间隔
-        last_exc: Optional[SseError] = None
-        for attempt in range(max_retries + 1):  # 首次 + 重试
-            try:
-                with httpx.Client(timeout=httpx_timeout) as client:  # 每次调用独立客户端，避免长流占用共享连接
-                    with client.stream(
-                        "POST", self.base_url + path, json=body, headers=self._headers()
-                    ) as response:  # json= 自动携带 Content-Type: application/json
-                        self._ensure_ok(response)  # 非 200 抛出 SseError
-                        return self._consume_sse(response)  # 逐块解析并拼接文本
-            except SseError as exc:
-                last_exc = exc
-                if exc.status_code == 401 and self.on_401:
-                    self.on_401()  # 重新登录，更新 config.token
-                    with httpx.Client(timeout=httpx_timeout) as client:
-                        with client.stream(
-                            "POST", self.base_url + path, json=body, headers=self._headers()
-                        ) as response:
-                            self._ensure_ok(response)
-                            return self._consume_sse(response)
-                elif exc.status_code == 500 and attempt < max_retries:
-                    wait_sec = 2 ** (attempt + 1)  # 2s, 4s
-                    print(f"[SSE 重试] 第 {attempt + 1} 次遇到 HTTP 500，{wait_sec}s 后重试...")
-                    time.sleep(wait_sec)
-                    continue
-                raise
-        raise last_exc
+
+        def do_request() -> SseResult:
+            with httpx.Client(timeout=httpx_timeout) as client:  # 每次调用独立客户端，避免长流占用共享连接
+                with client.stream(
+                    "POST", self.base_url + path, json=body, headers=self._headers()
+                ) as response:  # json= 自动携带 Content-Type: application/json
+                    self._ensure_ok(response)  # 非 200 抛出 SseError
+                    return self._consume_sse(response)  # 逐块解析并拼接文本
+
+        return self._execute_with_retry(do_request, retry_on_500=True, max_retries=max_retries)
 
     def _post_sse_multipart(
         self,
@@ -334,33 +328,16 @@ class SseClient:
             files = [('', ('', b'', 'application/octet-stream'))]
         read_timeout = timeout or self.timeout  # 读流超时：单次调用可覆盖默认值
         httpx_timeout = httpx.Timeout(read_timeout, connect=10.0)  # 连接超时固定 10 秒
-        last_exc: Optional[SseError] = None
-        for attempt in range(max_retries + 1):  # 首次 + 重试
-            try:
-                with httpx.Client(timeout=httpx_timeout) as client:
-                    with client.stream(
-                        "POST", self.base_url + path, data=data, files=files, headers=self._headers()
-                    ) as response:  # 不手动设置 Content-Type：由 httpx 自动生成 boundary（与前端拦截器删除 Content-Type 的行为一致）
-                        self._ensure_ok(response)  # 非 200 抛出 SseError
-                        return self._consume_sse(response)  # 逐块解析并拼接文本
-            except SseError as exc:
-                last_exc = exc
-                if exc.status_code == 401 and self.on_401:
-                    self.on_401()  # 重新登录，更新 config.token
-                    with httpx.Client(timeout=httpx_timeout) as client:
-                        with client.stream(
-                            "POST", self.base_url + path, data=data, files=files, headers=self._headers()
-                        ) as response:
-                            self._ensure_ok(response)
-                            return self._consume_sse(response)
-                elif exc.status_code == 500 and attempt < max_retries:
-                    # 500 服务端错误：等待后重试（指数退避）
-                    wait_sec = 2 ** (attempt + 1)  # 2s, 4s
-                    print(f"[SSE 重试] 第 {attempt + 1} 次遇到 HTTP 500，{wait_sec}s 后重试...")
-                    time.sleep(wait_sec)
-                    continue  # 进入下一次重试
-                raise  # 非 500 或重试耗尽：抛出异常
-        raise last_exc  # 重试耗尽仍未成功
+
+        def do_request() -> SseResult:
+            with httpx.Client(timeout=httpx_timeout) as client:
+                with client.stream(
+                    "POST", self.base_url + path, data=data, files=files, headers=self._headers()
+                ) as response:  # 不手动设置 Content-Type：由 httpx 自动生成 boundary（与前端拦截器删除 Content-Type 的行为一致）
+                    self._ensure_ok(response)  # 非 200 抛出 SseError
+                    return self._consume_sse(response)  # 逐块解析并拼接文本
+
+        return self._execute_with_retry(do_request, retry_on_500=True, max_retries=max_retries)
 
     # ------------------------------------------------------------------
     # 通用非流式 JSON 请求（创建/删除对话等管理接口）
@@ -377,7 +354,8 @@ class SseClient:
         支持 401 自动重新登录重试。
         """
         request_timeout = timeout or 30.0  # 非流式请求默认 30 秒超时
-        try:
+
+        def do_request() -> Dict[str, Any]:
             with httpx.Client(timeout=httpx.Timeout(request_timeout, connect=10.0)) as client:  # 独立客户端
                 resp = client.request(method, self.base_url + path, json=body, headers=self._headers())  # 携带真实鉴权头
             if resp.status_code != 200:  # HTTP 层失败：抛出带状态码的 SseError
@@ -389,18 +367,8 @@ class SseClient:
             if "application/json" not in content_type:  # 非 JSON 响应（如误返回 SSE 流）：无法按 Result 解析
                 raise SseError(f"响应非 JSON：Content-Type={content_type}", status_code=resp.status_code)
             return resp.json()  # 返回解析后的 JSON 字典（含 code/msg/data 等字段）
-        except SseError as exc:
-            if exc.status_code == 401 and self.on_401:
-                self.on_401()  # 重新登录
-                with httpx.Client(timeout=httpx.Timeout(request_timeout, connect=10.0)) as client:
-                    resp = client.request(method, self.base_url + path, json=body, headers=self._headers())
-                if resp.status_code != 200:
-                    raise SseError(
-                        f"请求失败（重试后）：HTTP {resp.status_code}，响应体：{resp.text[:500]}",
-                        status_code=resp.status_code,
-                    )
-                return resp.json()
-            raise
+
+        return self._execute_with_retry(do_request)  # 401 自动重登重发
 
     @staticmethod
     def _ensure_ok(response: httpx.Response) -> None:
@@ -440,8 +408,8 @@ class SseClient:
                         if first_chunk_ms is None and event_name not in ("start", "heartbeat", "end", "error"):  # 跳过控制事件，首个内容事件即首包耗时
                             first_chunk_ms = ts_ms
                         chunks.append(chunk)  # 记录原始块
-                        # if self.verbose:  # 实时打印 SSE 事件（Agent 调试模式）
-                        #     self._print_sse_event(chunk)
+                        if self.verbose:  # 实时打印 SSE 事件（Agent 调试模式，默认关闭）
+                            self._print_sse_event(chunk)
                         delta = self._extract_delta_text(chunk["event"], chunk["data"])  # 提取增量文本
                         if delta:  # 有增量文本则拼接
                             text_parts.append(delta)
@@ -470,10 +438,9 @@ class SseClient:
             elif has_substantial_data:
                 # 数据已基本完整，服务端关闭连接时未正确发送 chunked 终止块
                 # 这种情况浏览器能正常接收但 httpx 会报错，视为正常完成
-                # if self.verbose:
-                #     print(f"\n[注意] 连接被服务端非正常关闭，但已接收 {len(chunks)} 个事件，"
-                #           f"{sum(len(t) for t in text_parts):,} 字，视为正常完成。")
-                pass  # 静默处理，不打印到控制台
+                if self.verbose:  # 仅调试模式提示，默认静默不打印到控制台
+                    print(f"\n[注意] 连接被服务端非正常关闭，但已接收 {len(chunks)} 个事件，"
+                          f"{sum(len(t) for t in text_parts):,} 字，视为正常完成。")
             else:
                 # 数据量很少，真正的连接中断
                 raise SseError(
@@ -489,8 +456,8 @@ class SseClient:
             if first_chunk_ms is None and event_name not in ("start", "heartbeat", "end", "error"):  # 极端情况：首个内容事件即残留事件
                 first_chunk_ms = ts_ms
             chunks.append(chunk)  # 记录原始块
-            # if self.verbose:  # 实时打印
-            #     self._print_sse_event(chunk)
+            if self.verbose:  # 实时打印（Agent 调试模式，默认关闭）
+                self._print_sse_event(chunk)
             delta = self._extract_delta_text(chunk["event"], chunk["data"])  # 提取增量文本
             if delta:  # 有增量文本则拼接
                 text_parts.append(delta)

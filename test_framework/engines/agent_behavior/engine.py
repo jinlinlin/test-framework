@@ -147,9 +147,15 @@ class AgentBehaviorEngine(BaseEngine):
             target: 被测目标系统（透传为环境变量供 pytest 用例使用）。
         """
         self._run_id = self._cfg.get("run_id") or self._new_run_id()
+        # Layer 1 原生产物根（junit/allure-results/judge.json 等）由 config artifacts.base_dir 决定，
+        # 默认 artifacts/{ENGINE}（与 config_schema/agent.yaml 声明同构）。
         # 必须落为绝对路径：pytest 子进程的 cwd 是 cases_dir，
-        # 相对 junit 路径会在子进程基准下解析导致父子进程路径错位
-        self._artifacts_dir = (Path("artifacts") / ENGINE / self._run_id).resolve()
+        # 相对 junit 路径会在子进程基准下解析导致父子进程路径错位。
+        # 注：Layer 2 summary.json 由 JSONReporter 按固定契约 artifacts/{engine}/{run_id}/ 落盘
+        #（聚合器 glob artifacts/*/*/summary.json 依赖此约定），与 Layer 1 根分属两个维度、不受 base_dir 影响。
+        artifacts_cfg = self._cfg.get("artifacts") or {}
+        base_dir = artifacts_cfg.get("base_dir") or f"artifacts/{ENGINE}"
+        self._artifacts_dir = (Path(base_dir) / self._run_id).resolve()
         self._artifacts_dir.mkdir(parents=True, exist_ok=True)
         logger.info(f"run_id={self._run_id} 产物目录={self._artifacts_dir}")
 
