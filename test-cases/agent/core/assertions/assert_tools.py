@@ -1734,6 +1734,10 @@ def check_artifact_receipts(
 class AssertReporter:
     """断言日志格式化输出：每个断言打印期望、实际值、结果，失败时打印原因。
 
+    每次 check/warn/info 除打印外，还在 records 中留存一条结构化记录：
+    控制台输出打印即丢，Langfuse 上报层需要在用例结束后（conftest makereport
+    钩子）消费逐条断言明细，凭 records 才能在 Trace 上回放判定过程。
+
     用法：
         reporter = AssertReporter("文献解读")
         reporter.check("文件上传", expect="文件上传完成", actual="文件上传完成", passed=True)
@@ -1744,6 +1748,7 @@ class AssertReporter:
     """
 
     SEPARATOR = "━" * 62  # 分隔线
+    TEXT_LIMIT = 500  # 单条记录 expect/actual/reason 的留存截断长度（防超长输出撑爆上报体）
 
     def __init__(self, case_name: str, total: int = 0) -> None:
         """初始化报告器。
@@ -1759,6 +1764,15 @@ class AssertReporter:
         self.failed = 0  # 失败数（硬断言）
         self.warned = 0  # 警告数（软断言）
         self.info_count = 0  # 信息数
+        self.records: List[Dict[str, Any]] = []  # 逐条结构化留痕，供上报层在用例结束后消费
+        # 自注册为"当前用例的断言报告器"（与 _current_trace 同套路）：conftest 的
+        # makereport 钩子拿不到测试体内的 reporter 局部变量，凭模块级注册表传递，
+        # 保持用例代码零改动。静默失败：本模块被独立复用（无 Langfuse 集成环境）时不崩。
+        try:
+            from core.clients.langfuse_integration import set_current_assert_reporter
+            set_current_assert_reporter(self)
+        except Exception:  # noqa: BLE001 - 上报层任何异常都不影响断言主流程
+            pass
 
     def check(
         self,
@@ -1782,13 +1796,27 @@ class AssertReporter:
         self.current += 1
         if passed:
             self.passed += 1
+            status = "pass"
             result_icon = "[PASS] 通过"
         elif soft:
             self.warned += 1
+            status = "warn"
             result_icon = "[WARN] 警告（软断言）"
         else:
             self.failed += 1
+            status = "fail"
             result_icon = "[FAIL] 失败"
+
+        # 结构化留痕：与打印内容同源，供 Langfuse 逐条上报（详见 add_assertion_details）
+        self.records.append({
+            "seq": self.current,
+            "name": name,
+            "status": status,
+            "soft": soft,
+            "expect": (expect or "")[:self.TEXT_LIMIT],
+            "actual": (actual or "")[:self.TEXT_LIMIT],
+            "reason": (reason or "")[:self.TEXT_LIMIT],
+        })
 
         # 进度显示
         progress = f"{self.current}/{self.total}" if self.total > 0 else str(self.current)
@@ -1814,6 +1842,15 @@ class AssertReporter:
         """
         self.current += 1
         self.warned += 1
+        self.records.append({
+            "seq": self.current,
+            "name": name,
+            "status": "warn",
+            "soft": True,
+            "expect": "",
+            "actual": (message or "")[:self.TEXT_LIMIT],
+            "reason": "",
+        })
         progress = f"{self.current}/{self.total}" if self.total > 0 else str(self.current)
 
         print(f"\n{self.SEPARATOR}")
@@ -1830,6 +1867,15 @@ class AssertReporter:
         """
         self.current += 1
         self.info_count += 1
+        self.records.append({
+            "seq": self.current,
+            "name": name,
+            "status": "info",
+            "soft": False,
+            "expect": "",
+            "actual": (message or "")[:self.TEXT_LIMIT],
+            "reason": "",
+        })
         progress = f"{self.current}/{self.total}" if self.total > 0 else str(self.current)
 
         print(f"\n{self.SEPARATOR}")
@@ -1859,8 +1905,12 @@ class AssertReporter:
         pytest 结果；本方法补上这道门禁，确保「汇总 [FAIL]」与 pytest 失败一致。
         """
         if self.failed > 0:
+            # 消息带失败断言名：本地日志、pytest 报告、Langfuse「测试失败」事件三处
+            # 信息对齐（Langfuse 侧即使明细上报失败，这里也够定位到是哪几条挂了）
+            _failed_names = "、".join(r["name"] for r in self.records if r["status"] == "fail")
             raise AssertionError(
-                f"{self.case_name}：{self.failed} 个硬断言未通过（详见上方断言汇总与 test_output 产物）"
+                f"{self.case_name}：{self.failed} 个硬断言未通过（{_failed_names}；"
+                f"详见上方断言汇总与 test_output 产物）"
             )
 
 

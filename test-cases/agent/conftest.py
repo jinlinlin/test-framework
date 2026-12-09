@@ -22,7 +22,9 @@ import pytest  # pytest 框架
 
 from core.clients.langfuse_integration import (  # Langfuse Trace 上报 + 维度标签
     build_trace_tags,
+    get_current_assert_reporter,
     get_langfuse_reporter,
+    set_current_assert_reporter,
 )
 from core.clients.sse_client import SseClient  # SSE 流式客户端
 from core.scoring_policy import DEFAULT_POLICY  # 统一评分策略（5 维、缺失计 0、豁免机制）
@@ -329,6 +331,10 @@ def pytest_runtest_setup(item):
     里，早于 makereport；序号必须在测试体执行前就位，重试轮的所有 Span/Event 才能带上
     正确的 ·#N 后缀。setup 阶段失败同样计数，序号与实际尝试次数保持一致。
     """
+    # 每次尝试进入测试体前清空断言报告器注册表：用例在体内构造 AssertReporter
+    # 时自注册（见 assert_tools），而 setup 早于测试体；先清后注册可防上一条
+    # 用例/上一轮尝试的 reporter 串入本次 makereport 上报。
+    set_current_assert_reporter(None)
     reporter = getattr(item.session, "_langfuse_reporter", None)
     # 只对已建 Trace 的用例计数（offline 用例在 protocol 钩子里就被跳过，无 _langfuse_trace；
     # 若此处照样递增，会把上一条用例的 attempt 值推高，虽不影响其上报，但语义不干净）
@@ -355,6 +361,7 @@ def pytest_runtest_makereport(item, call):
         reporter.add_test_result(
             trace,
             passed=passed,
+            assert_reporter=get_current_assert_reporter(),  # 逐条断言明细与汇总计数的上报源
             failure_message=failure_message,
             attempt=getattr(item, "_langfuse_attempt", 1) or 1,
         )

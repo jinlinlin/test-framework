@@ -4,8 +4,8 @@
 每次测试运行自动上报：
 - Trace（用例级）：用例名、状态、耗时、模型
 - Span（步骤级）：SSE 调用、工具调用链路
-- Score（评分）：Judge 八维分数、断言通过率
-- Event（事件）：产物文件引用
+- Score（评分）：Judge 八维分数、断言通过/失败/警告计数
+- Event（事件）：产物文件引用、逐条断言明细
 
 未配置 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY 时静默禁用，不影响测试运行。
 
@@ -658,6 +658,63 @@ class LangfuseReporter:
         except Exception as e:
             print(f"[Langfuse] 添加 Judge 评分失败：{e}")
 
+    def add_assertion_details(self, trace: Any, assert_reporter: Any) -> None:
+        """逐条断言明细（AssertReporter.records）上报为 Langfuse Event。
+
+        双层形态：
+        ① 全量明细一个 Event（含每条断言的序号/期望/实际/软硬/原因，
+           保证可回放、可审计）；② 仅未通过项（fail/warn）逐条独立成
+           Event，Trace 树上直接见红点/黄点，不必展开大 Event 再找。
+        不逐条写 Score：几十个布尔分数会淹没评分面板与 Judge 维度
+           趋势图；计数类汇总由 add_test_result 的 Score 承担。
+
+        Args:
+            trace: Langfuse Trace 对象。
+            assert_reporter: AssertReporter 对象（含 records 留痕）。
+        """
+        if not trace or not self._enabled:
+            return
+        records = getattr(assert_reporter, "records", None) or []
+        if not records:
+            print("[Langfuse] 断言明细：跳过（reporter 无逐条留痕）")
+            return
+        try:
+            _failed = [r for r in records if r.get("status") == "fail"]
+            _warned = [r for r in records if r.get("status") == "warn"]
+            # ① 全量明细：一条 Event 承载全部断言记录（打印同源的期望/实际/原因）
+            trace.event(
+                name=self._n("断言明细"),
+                input={
+                    "用例": getattr(assert_reporter, "case_name", ""),
+                    "预期断言总数": getattr(assert_reporter, "total", 0),
+                },
+                output={"断言记录": records},
+                metadata={
+                    "node_type": "assertion_details",
+                    "hard_failed": len(_failed),
+                    "soft_warned": len(_warned),
+                    **self._attempt_md,
+                },
+            )
+            # ② 未通过项独立成节点：期望/实际/原因全在节点内，失败原因从
+            # Trace 树直接可读，不再需要回本地翻控制台输出（截断已在 records 落盘时完成）
+            for r in _failed + _warned:
+                prefix = "断言失败" if r.get("status") == "fail" else "断言警告"
+                trace.event(
+                    name=self._n(f"{prefix}·{r['name']}"),
+                    input={"断言序号": r["seq"], "期望": r["expect"]},
+                    output={"实际": r["actual"], "原因": r["reason"] or "未记录原因"},
+                    metadata={
+                        "seq": r["seq"],
+                        "soft": r["soft"],
+                        "node_type": "assertion_result",
+                        **self._attempt_md,
+                    },
+                )
+            print(f"[Langfuse] 断言明细已上报：{len(records)} 条（失败 {len(_failed)}，警告 {len(_warned)}）")
+        except Exception as e:
+            print(f"[Langfuse] 断言明细上报失败：{e}")
+
     def add_test_result(
         self,
         trace: Any,
@@ -693,6 +750,9 @@ class LangfuseReporter:
             if assert_reporter:
                 trace.score(name="assert_passed", value=float(assert_reporter.passed))
                 trace.score(name="assert_failed", value=float(assert_reporter.failed))
+                trace.score(name="assert_warned", value=float(assert_reporter.warned))
+                # 汇总计数之外同步逐条明细（全量 Event + 未通过项独立 Event）
+                self.add_assertion_details(trace, assert_reporter)
             # 测试失败时记录失败原因到 Trace output + Event（事件名带尝试序号）
             if not passed and failure_message:
                 trace.update(output={"test_failed": failure_message, "attempt": self._attempt})
@@ -1009,6 +1069,7 @@ class LangfuseReporter:
 
 _langfuse_reporter: Optional[LangfuseReporter] = None
 _current_trace: Optional[Any] = None  # 当前用例的 Trace（conftest.py 设置，_save_full_artifacts 读取）
+_current_assert_reporter: Optional[Any] = None  # 当前用例的 AssertReporter（构造时自注册，makereport 钩子读取）
 
 
 def get_langfuse_reporter() -> LangfuseReporter:
@@ -1028,3 +1089,14 @@ def set_current_trace(trace: Any) -> None:
 def get_current_trace() -> Optional[Any]:
     """获取当前用例的 Trace（由 _save_full_artifacts 调用）。"""
     return _current_trace
+
+
+def set_current_assert_reporter(assert_reporter: Any) -> None:
+    """登记当前用例的断言报告器（AssertReporter 构造时自注册；conftest 每次尝试前清 None）。"""
+    global _current_assert_reporter
+    _current_assert_reporter = assert_reporter
+
+
+def get_current_assert_reporter() -> Optional[Any]:
+    """获取当前用例的断言报告器（由 conftest makereport 钩子读取，传给 add_test_result）。"""
+    return _current_assert_reporter
