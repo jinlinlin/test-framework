@@ -93,7 +93,7 @@ from test_cases.paper_interpret.test_paper_common import (  # 共享常量 / fix
     PAPER_SOURCE, PAPER_TASK_TYPE,
     PAPER_CONVERSATIONS_CREATE_PATH, PAPER_CONVERSATIONS_PATH, PAPER_TIMEOUT,
     get_expected_points,
-    _build_judge_content, _cleanup_conversation, _report_eval_outcome, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
+    _ai_answer_text, _build_judge_content, _cleanup_conversation, _report_eval_outcome, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
 )
 
 pytestmark = [pytest.mark.paper, pytest.mark.agent]  # 本模块全部用例统一标记 paper + agent；失败重试由 pytest.ini 的 --force-reruns 全局控制
@@ -471,6 +471,11 @@ class TestOocRefusal:
                 model_name=model_name,
                 timeout=PAPER_TIMEOUT,
             )
+
+            # 取数口径切换：本用例的拒答信号与编造扫描必须只落在 AI 真正说出的话上—
+            # —客户端返回的混合体里 read_file 回执（论文原文/技能说明书）同样会命中
+            # "未提及/没有报告"等词，拿它做拒答判定会把“没拒答”误读成“已拒答”。
+            text = _ai_answer_text(chunks)
 
             reporter = AssertReporter("文献解读 OOC 拒答", total=8)
             # 提前提取工具调用（确保断言失败时产物仍能保存）

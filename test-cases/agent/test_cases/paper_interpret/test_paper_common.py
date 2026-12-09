@@ -105,6 +105,10 @@ def _extract_judge_content(text: str, max_chars: int = 12000) -> str:
     """从 AI 回答中智能采样，供裁判模型评估。
 
     策略：优先找 Markdown 标题区域，从实际内容的前/中/后三段采样。
+
+    前提：入参必须是 _ai_answer_text 产出的纯 AI 文本。传混合体（含工具回执）时，
+    "第一个标题"会命中 read_file 回执里技能说明书的章节标题，采样窗口整段落进
+    提示词与论文原文，裁判评的就不是 AI 的回答了（2026-12-08 真实轨迹取证）。
     """
     if len(text) <= max_chars:
         return text
@@ -145,6 +149,30 @@ def _build_judge_content(text: str, document_text: str = "", max_chars: int = 12
         return combined, "AI回答+文档"
     else:
         return _extract_judge_content(text, max_chars=max_chars), "AI回答"
+
+
+def _ai_answer_text(chunks: List[Dict[str, Any]]) -> str:
+    """评估与内容类断言的统一取数口径：只取 AI 实际说出的文本。
+
+    为什么需要它：sse_client 返回的 text 是把 messages 事件里**所有角色**的 content
+    无差别拼接的混合体——用户附件说明（<uploaded_files>）、系统提示、read_file 回执里的
+    技能说明书全文与论文英文原文都在里面。真实一次执行实测混合体 46,855 字中 AI 回答
+    仅 610 字（工具回执占 94.2%），拿它当"AI 回答"会造成两类后果：
+    - 裁判评错对象：评语点名的"语言约束/格式要求/基准任务列表"出自技能说明书，
+      产品输出的解读正文里根本没有；
+    - 内容断言失去判别力：「AI 回答 ≥200 字」「Markdown 章节语义」「关键数据点命中」
+      「黄金要点覆盖」在 AI 一个字的实质内容都没产出时照样全绿（假绿）。
+
+    返回空串时**不回退**混合体：拿不到 AI 文本正是这些断言要抓的失败，回退等于把
+    噪音重新请回评估现场。
+
+    Args:
+        chunks: SSE 事件块列表（paper_chat_stream 返回的原始事件流）。
+
+    Returns:
+        AI 回答文本（流式分片按出现顺序拼接）；无 AI 消息时为空串。
+    """
+    return extract_ai_final_response(chunks)
 
 
 def build_optimized_scores(judge_result: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
@@ -240,10 +268,10 @@ def _save_full_artifacts(
     if document_text:
         (case_dir / f"{ts}_document.md").write_text(document_text, encoding="utf-8")
 
-    # 3c. 裁判实际被评内容：用与用例主体相同的纯函数重建（同 text + 同
-    # document_text 产出逐字一致），供 Langfuse「Judge 评分」展示与评分
-    # 对象对齐；q2 等编辑重建场景由调用方传入的 document_text 保证同源。
-    judge_content, _judge_content_src = _build_judge_content(text or "", document_text or "")
+    # 3c. 裁判实际被评内容：优先用第 3 步已提取的纯 AI 回答重建（与用例主体同一
+    # 函数同一输入 → 逐字一致），Langfuse「Judge 评分」展示与真实评分对象才对得上；
+    # 形参 text 仅作提取失败时的兜底，避免调用方漏切口径时展示层又漂回混合体。
+    judge_content, _judge_content_src = _build_judge_content(ai_response or text or "", document_text or "")
 
     # 4. 工具调用详情
     if tool_calls:

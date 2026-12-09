@@ -84,7 +84,7 @@ from core.constants import ALL_JUDGE_DIMENSIONS, DIMENSION_NAMES
 from test_cases.paper_interpret.test_paper_common import (  # 共享常量 / fixtures / 辅助函数
     PAPER_SOURCE, PAPER_TASK_TYPE, PAPER_EXPECTED_INTENT,
     PAPER_CONVERSATIONS_CREATE_PATH, PAPER_CONVERSATIONS_PATH, PAPER_TIMEOUT,
-    _build_judge_content, _cleanup_conversation, _report_eval_outcome, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
+    _ai_answer_text, _build_judge_content, _cleanup_conversation, _report_eval_outcome, _report_perf_and_summary, _save_full_artifacts, _run_judge_async,
     get_expected_points,
 )
 
@@ -159,6 +159,11 @@ class TestSingleRound:
                 model_name=model_name,
                 timeout=PAPER_TIMEOUT,
             )
+
+            # 取数口径切换：客户端返回的 text 是 messages 事件全角色拼接的混合体（含
+            # read_file 回执里的论文原文与技能说明书），下游字数/章节/数据点/要点断言
+            # 与 Judge 评分均只应看 AI 真正说出的话；原始事件流仍完整留在 chunks 里。
+            text = _ai_answer_text(chunks)
 
             # 初始化断言报告器
             reporter = AssertReporter("文献解读首次提问", total=26)
@@ -960,6 +965,8 @@ def _run_follow_up_scenario(
             model_name=model_name,
             timeout=PAPER_TIMEOUT,
         )
+        # 口径同 INT-001：首次提问的评估与内容断言只看 AI-only 文本
+        text1 = _ai_answer_text(chunks1)
         assert_sse_complete(chunks1)
         assert text1, "首次提问返回空文本"
         assert len(text1) >= 200, f"首次提问回答过短（{len(text1)} 字）"
@@ -1034,6 +1041,8 @@ def _run_follow_up_scenario(
             model_name=model_name,
             timeout=PAPER_TIMEOUT,
         )
+        # 口径同首次提问：追问的拒答判定/字数/章节/评分均只看 AI-only 文本
+        text2 = _ai_answer_text(chunks2)
 
         # 初始化断言报告器
         reporter = AssertReporter(label, total=scenario["reporter_total"])

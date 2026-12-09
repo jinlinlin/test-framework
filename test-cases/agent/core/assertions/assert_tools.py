@@ -273,13 +273,19 @@ def extract_ai_final_response(blocks: List[SseChunk]) -> str:
     - Agent 思考过程（thinking/reasoning_content）
     - AI 最终回答（流式分片）
 
-    本函数只提取 AI 的最终回答：最后一个 AIMessage/AIMessageChunk 的文本内容。
+    本函数按角色白名单（AIMessage/AIMessageChunk 或 role=assistant）取 AI 消息，
+    **跳过带 tool_calls 的消息**，再把剩余分片**按出现顺序全部拼接**（流式回答分散在
+    多个分片里，取"最后一个分片"只会得到半句话）；未命中时返回空串。
+
+    注意：下方两条剔除判据（<uploaded_files> 前缀、超长且含 Abstract/Introduction）
+    是文献解读链路的历史约定而非通用规则，暂不参数化（无第二消费者）；接入新业务形态
+    时需先把它改成注入式特征集，否则换用例即误删/漏删内容。
 
     Args:
         blocks: SSE 事件块列表。
 
     Returns:
-        AI 的最终回答文本；若未找到则返回空串。
+        AI 的回答文本（分片拼接）；若未找到则返回空串。
     """
     # 收集所有 AI 消息的文本
     ai_messages: List[str] = []
